@@ -1,0 +1,2892 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Arduino Ultrasonic Parking Sensor</title>
+<meta name="claude:search" content="An interactive simulation of an Arduino Uno parking sensor with an HC-SR04 ultrasonic sensor, LCD, three LEDs and a buzzer. Drag the car or move the slider to change the distance and watch the compiled sketch react, with trigger and echo signals and a serial monitor. Also called a distance alarm or reverse parking simulator.">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  body{margin:0;background:#0b1220;color:#cbd5e1;font:15px system-ui,sans-serif}
+  main{max-width:1280px;margin:0 auto;padding:8px}
+  canvas{width:100%;height:auto;display:block;touch-action:pan-y;cursor:ew-resize;border-radius:12px}
+  .bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px 4px}
+  input[type=range]{flex:1;min-width:200px}
+  button{background:#1d4ed8;color:#fff;border:0;border-radius:8px;padding:9px 16px;font:inherit;cursor:pointer}
+  output{min-width:190px;font-weight:700;color:#fff}
+</style>
+</head>
+<body>
+<main>
+  <canvas id="sim" width="1280" height="720" aria-label="Parking sensor simulation"></canvas>
+  <div class="bar">
+    <label for="dist">Distance</label>
+    <input id="dist" type="range" min="2" max="450" value="150">
+    <output id="distOut">150 cm</output>
+    <button id="demo">Stop demo</button>
+    <button id="pause">Pause</button>
+    <button id="sound">Sound on</button>
+  </div>
+</main>
+<script>
+(() => {
+  // node_modules/avr8js/dist/esm/cpu/interrupt.js
+  function avrInterrupt(cpu2, addr) {
+    const sp = cpu2.dataView.getUint16(93, true);
+    cpu2.data[sp] = cpu2.pc & 255;
+    cpu2.data[sp - 1] = cpu2.pc >> 8 & 255;
+    if (cpu2.pc22Bits) {
+      cpu2.data[sp - 2] = cpu2.pc >> 16 & 255;
+    }
+    cpu2.dataView.setUint16(93, sp - (cpu2.pc22Bits ? 3 : 2), true);
+    cpu2.data[95] &= 127;
+    cpu2.cycles += 2;
+    cpu2.pc = addr;
+  }
+
+  // node_modules/avr8js/dist/esm/cpu/cpu.js
+  var registerSpace = 256;
+  var MAX_INTERRUPTS = 128;
+  var CPU = class {
+    constructor(progMem, sramBytes = 8192) {
+      this.progMem = progMem;
+      this.sramBytes = sramBytes;
+      this.data = new Uint8Array(this.sramBytes + registerSpace);
+      this.data16 = new Uint16Array(this.data.buffer);
+      this.dataView = new DataView(this.data.buffer);
+      this.progBytes = new Uint8Array(this.progMem.buffer);
+      this.readHooks = [];
+      this.writeHooks = [];
+      this.pendingInterrupts = new Array(MAX_INTERRUPTS);
+      this.nextClockEvent = null;
+      this.clockEventPool = [];
+      this.pc22Bits = this.progBytes.length > 131072;
+      this.gpioPorts = /* @__PURE__ */ new Set();
+      this.gpioByPort = [];
+      this.onWatchdogReset = () => {
+      };
+      this.pc = 0;
+      this.cycles = 0;
+      this.nextInterrupt = -1;
+      this.maxInterrupt = 0;
+      this.reset();
+    }
+    reset() {
+      this.SP = this.data.length - 1;
+      this.pc = 0;
+      this.pendingInterrupts.fill(null);
+      this.nextInterrupt = -1;
+      this.nextClockEvent = null;
+    }
+    readData(addr) {
+      if (addr >= 32 && this.readHooks[addr]) {
+        return this.readHooks[addr](addr);
+      }
+      return this.data[addr];
+    }
+    writeData(addr, value, mask = 255) {
+      const hook = this.writeHooks[addr];
+      if (hook) {
+        if (hook(value, this.data[addr], addr, mask)) {
+          return;
+        }
+      }
+      this.data[addr] = value;
+    }
+    get SP() {
+      return this.dataView.getUint16(93, true);
+    }
+    set SP(value) {
+      this.dataView.setUint16(93, value, true);
+    }
+    get SREG() {
+      return this.data[95];
+    }
+    get interruptsEnabled() {
+      return this.SREG & 128 ? true : false;
+    }
+    setInterruptFlag(interrupt) {
+      const { flagRegister, flagMask, enableRegister, enableMask } = interrupt;
+      if (interrupt.inverseFlag) {
+        this.data[flagRegister] &= ~flagMask;
+      } else {
+        this.data[flagRegister] |= flagMask;
+      }
+      if (this.data[enableRegister] & enableMask) {
+        this.queueInterrupt(interrupt);
+      }
+    }
+    updateInterruptEnable(interrupt, registerValue) {
+      const { enableMask, flagRegister, flagMask, inverseFlag } = interrupt;
+      if (registerValue & enableMask) {
+        const bitSet = this.data[flagRegister] & flagMask;
+        if (inverseFlag ? !bitSet : bitSet) {
+          this.queueInterrupt(interrupt);
+        }
+      } else {
+        this.clearInterrupt(interrupt, false);
+      }
+    }
+    queueInterrupt(interrupt) {
+      const { address } = interrupt;
+      this.pendingInterrupts[address] = interrupt;
+      if (this.nextInterrupt === -1 || this.nextInterrupt > address) {
+        this.nextInterrupt = address;
+      }
+      if (address > this.maxInterrupt) {
+        this.maxInterrupt = address;
+      }
+    }
+    clearInterrupt({ address, flagRegister, flagMask }, clearFlag = true) {
+      if (clearFlag) {
+        this.data[flagRegister] &= ~flagMask;
+      }
+      const { pendingInterrupts, maxInterrupt } = this;
+      if (!pendingInterrupts[address]) {
+        return;
+      }
+      pendingInterrupts[address] = null;
+      if (this.nextInterrupt === address) {
+        this.nextInterrupt = -1;
+        for (let i = address + 1; i <= maxInterrupt; i++) {
+          if (pendingInterrupts[i]) {
+            this.nextInterrupt = i;
+            break;
+          }
+        }
+      }
+    }
+    clearInterruptByFlag(interrupt, registerValue) {
+      const { flagRegister, flagMask } = interrupt;
+      if (registerValue & flagMask) {
+        this.data[flagRegister] &= ~flagMask;
+        this.clearInterrupt(interrupt);
+      }
+    }
+    addClockEvent(callback, cycles) {
+      const { clockEventPool } = this;
+      cycles = this.cycles + Math.max(1, cycles);
+      const maybeEntry = clockEventPool.pop();
+      const entry = maybeEntry !== null && maybeEntry !== void 0 ? maybeEntry : { cycles, callback, next: null };
+      entry.cycles = cycles;
+      entry.callback = callback;
+      let { nextClockEvent: clockEvent } = this;
+      let lastItem = null;
+      while (clockEvent && clockEvent.cycles < cycles) {
+        lastItem = clockEvent;
+        clockEvent = clockEvent.next;
+      }
+      if (lastItem) {
+        lastItem.next = entry;
+        entry.next = clockEvent;
+      } else {
+        this.nextClockEvent = entry;
+        entry.next = clockEvent;
+      }
+      return callback;
+    }
+    updateClockEvent(callback, cycles) {
+      if (this.clearClockEvent(callback)) {
+        this.addClockEvent(callback, cycles);
+        return true;
+      }
+      return false;
+    }
+    clearClockEvent(callback) {
+      let { nextClockEvent: clockEvent } = this;
+      if (!clockEvent) {
+        return false;
+      }
+      const { clockEventPool } = this;
+      let lastItem = null;
+      while (clockEvent) {
+        if (clockEvent.callback === callback) {
+          if (lastItem) {
+            lastItem.next = clockEvent.next;
+          } else {
+            this.nextClockEvent = clockEvent.next;
+          }
+          if (clockEventPool.length < 10) {
+            clockEventPool.push(clockEvent);
+          }
+          return true;
+        }
+        lastItem = clockEvent;
+        clockEvent = clockEvent.next;
+      }
+      return false;
+    }
+    tick() {
+      const { nextClockEvent } = this;
+      if (nextClockEvent && nextClockEvent.cycles <= this.cycles) {
+        nextClockEvent.callback();
+        this.nextClockEvent = nextClockEvent.next;
+        if (this.clockEventPool.length < 10) {
+          this.clockEventPool.push(nextClockEvent);
+        }
+      }
+      const { nextInterrupt } = this;
+      if (this.interruptsEnabled && nextInterrupt >= 0) {
+        const interrupt = this.pendingInterrupts[nextInterrupt];
+        avrInterrupt(this, interrupt.address);
+        if (!interrupt.constant) {
+          this.clearInterrupt(interrupt);
+        }
+      }
+    }
+  };
+
+  // node_modules/avr8js/dist/esm/cpu/instruction.js
+  function isTwoWordInstruction(opcode) {
+    return (
+      /* LDS */
+      (opcode & 65039) === 36864 || /* STS */
+      (opcode & 65039) === 37376 || /* CALL */
+      (opcode & 65038) === 37902 || /* JMP */
+      (opcode & 65038) === 37900
+    );
+  }
+  function avrInstruction(cpu2) {
+    const opcode = cpu2.progMem[cpu2.pc];
+    if ((opcode & 64512) === 7168) {
+      const d = cpu2.data[(opcode & 496) >> 4];
+      const r = cpu2.data[opcode & 15 | (opcode & 512) >> 5];
+      const sum = d + r + (cpu2.data[95] & 1);
+      const R = sum & 255;
+      cpu2.data[(opcode & 496) >> 4] = R;
+      let sreg = cpu2.data[95] & 192;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= (R ^ r) & (d ^ R) & 128 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= sum & 256 ? 1 : 0;
+      sreg |= 1 & (d & r | r & ~R | ~R & d) ? 32 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 64512) === 3072) {
+      const d = cpu2.data[(opcode & 496) >> 4];
+      const r = cpu2.data[opcode & 15 | (opcode & 512) >> 5];
+      const R = d + r & 255;
+      cpu2.data[(opcode & 496) >> 4] = R;
+      let sreg = cpu2.data[95] & 192;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= (R ^ r) & (R ^ d) & 128 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= d + r & 256 ? 1 : 0;
+      sreg |= 1 & (d & r | r & ~R | ~R & d) ? 32 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 65280) === 38400) {
+      const addr = 2 * ((opcode & 48) >> 4) + 24;
+      const value = cpu2.dataView.getUint16(addr, true);
+      const R = value + (opcode & 15 | (opcode & 192) >> 2) & 65535;
+      cpu2.dataView.setUint16(addr, R, true);
+      let sreg = cpu2.data[95] & 224;
+      sreg |= R ? 0 : 2;
+      sreg |= 32768 & R ? 4 : 0;
+      sreg |= ~value & R & 32768 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= ~R & value & 32768 ? 1 : 0;
+      cpu2.data[95] = sreg;
+      cpu2.cycles++;
+    } else if ((opcode & 64512) === 8192) {
+      const R = cpu2.data[(opcode & 496) >> 4] & cpu2.data[opcode & 15 | (opcode & 512) >> 5];
+      cpu2.data[(opcode & 496) >> 4] = R;
+      let sreg = cpu2.data[95] & 225;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 61440) === 28672) {
+      const R = cpu2.data[((opcode & 240) >> 4) + 16] & (opcode & 15 | (opcode & 3840) >> 4);
+      cpu2.data[((opcode & 240) >> 4) + 16] = R;
+      let sreg = cpu2.data[95] & 225;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 65039) === 37893) {
+      const value = cpu2.data[(opcode & 496) >> 4];
+      const R = value >>> 1 | 128 & value;
+      cpu2.data[(opcode & 496) >> 4] = R;
+      let sreg = cpu2.data[95] & 224;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= value & 1;
+      sreg |= sreg >> 2 & 1 ^ sreg & 1 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 65423) === 38024) {
+      cpu2.data[95] &= ~(1 << ((opcode & 112) >> 4));
+    } else if ((opcode & 65032) === 63488) {
+      const b = opcode & 7;
+      const d = (opcode & 496) >> 4;
+      cpu2.data[d] = ~(1 << b) & cpu2.data[d] | (cpu2.data[95] >> 6 & 1) << b;
+    } else if ((opcode & 64512) === 62464) {
+      if (!(cpu2.data[95] & 1 << (opcode & 7))) {
+        cpu2.pc = cpu2.pc + (((opcode & 504) >> 3) - (opcode & 512 ? 64 : 0));
+        cpu2.cycles++;
+      }
+    } else if ((opcode & 64512) === 61440) {
+      if (cpu2.data[95] & 1 << (opcode & 7)) {
+        cpu2.pc = cpu2.pc + (((opcode & 504) >> 3) - (opcode & 512 ? 64 : 0));
+        cpu2.cycles++;
+      }
+    } else if ((opcode & 65423) === 37896) {
+      cpu2.data[95] |= 1 << ((opcode & 112) >> 4);
+    } else if ((opcode & 65032) === 64e3) {
+      const d = cpu2.data[(opcode & 496) >> 4];
+      const b = opcode & 7;
+      cpu2.data[95] = cpu2.data[95] & 191 | (d >> b & 1 ? 64 : 0);
+    } else if ((opcode & 65038) === 37902) {
+      const k = cpu2.progMem[cpu2.pc + 1] | (opcode & 1) << 16 | (opcode & 496) << 13;
+      const ret = cpu2.pc + 2;
+      const sp = cpu2.dataView.getUint16(93, true);
+      const { pc22Bits } = cpu2;
+      cpu2.data[sp] = 255 & ret;
+      cpu2.data[sp - 1] = ret >> 8 & 255;
+      if (pc22Bits) {
+        cpu2.data[sp - 2] = ret >> 16 & 255;
+      }
+      cpu2.dataView.setUint16(93, sp - (pc22Bits ? 3 : 2), true);
+      cpu2.pc = k - 1;
+      cpu2.cycles += pc22Bits ? 4 : 3;
+    } else if ((opcode & 65280) === 38912) {
+      const A = opcode & 248;
+      const b = opcode & 7;
+      const R = cpu2.readData((A >> 3) + 32);
+      const mask = 1 << b;
+      cpu2.writeData((A >> 3) + 32, R & ~mask, mask);
+    } else if ((opcode & 65039) === 37888) {
+      const d = (opcode & 496) >> 4;
+      const R = 255 - cpu2.data[d];
+      cpu2.data[d] = R;
+      let sreg = cpu2.data[95] & 225 | 1;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 64512) === 5120) {
+      const val1 = cpu2.data[(opcode & 496) >> 4];
+      const val2 = cpu2.data[opcode & 15 | (opcode & 512) >> 5];
+      const R = val1 - val2;
+      let sreg = cpu2.data[95] & 192;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= 0 !== ((val1 ^ val2) & (val1 ^ R) & 128) ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= val2 > val1 ? 1 : 0;
+      sreg |= 1 & (~val1 & val2 | val2 & R | R & ~val1) ? 32 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 64512) === 1024) {
+      const arg1 = cpu2.data[(opcode & 496) >> 4];
+      const arg2 = cpu2.data[opcode & 15 | (opcode & 512) >> 5];
+      let sreg = cpu2.data[95];
+      const r = arg1 - arg2 - (sreg & 1);
+      sreg = sreg & 192 | (!r && sreg >> 1 & 1 ? 2 : 0) | (arg2 + (sreg & 1) > arg1 ? 1 : 0);
+      sreg |= 128 & r ? 4 : 0;
+      sreg |= (arg1 ^ arg2) & (arg1 ^ r) & 128 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= 1 & (~arg1 & arg2 | arg2 & r | r & ~arg1) ? 32 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 61440) === 12288) {
+      const arg1 = cpu2.data[((opcode & 240) >> 4) + 16];
+      const arg2 = opcode & 15 | (opcode & 3840) >> 4;
+      const r = arg1 - arg2;
+      let sreg = cpu2.data[95] & 192;
+      sreg |= r ? 0 : 2;
+      sreg |= 128 & r ? 4 : 0;
+      sreg |= (arg1 ^ arg2) & (arg1 ^ r) & 128 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= arg2 > arg1 ? 1 : 0;
+      sreg |= 1 & (~arg1 & arg2 | arg2 & r | r & ~arg1) ? 32 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 64512) === 4096) {
+      if (cpu2.data[(opcode & 496) >> 4] === cpu2.data[opcode & 15 | (opcode & 512) >> 5]) {
+        const nextOpcode = cpu2.progMem[cpu2.pc + 1];
+        const skipSize = isTwoWordInstruction(nextOpcode) ? 2 : 1;
+        cpu2.pc += skipSize;
+        cpu2.cycles += skipSize;
+      }
+    } else if ((opcode & 65039) === 37898) {
+      const value = cpu2.data[(opcode & 496) >> 4];
+      const R = value - 1;
+      cpu2.data[(opcode & 496) >> 4] = R;
+      let sreg = cpu2.data[95] & 225;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= 128 === value ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      cpu2.data[95] = sreg;
+    } else if (opcode === 38169) {
+      const retAddr = cpu2.pc + 1;
+      const sp = cpu2.dataView.getUint16(93, true);
+      const eind = cpu2.data[92];
+      cpu2.data[sp] = retAddr & 255;
+      cpu2.data[sp - 1] = retAddr >> 8 & 255;
+      cpu2.data[sp - 2] = retAddr >> 16 & 255;
+      cpu2.dataView.setUint16(93, sp - 3, true);
+      cpu2.pc = (eind << 16 | cpu2.dataView.getUint16(30, true)) - 1;
+      cpu2.cycles += 3;
+    } else if (opcode === 37913) {
+      const eind = cpu2.data[92];
+      cpu2.pc = (eind << 16 | cpu2.dataView.getUint16(30, true)) - 1;
+      cpu2.cycles++;
+    } else if (opcode === 38360) {
+      const rampz = cpu2.data[91];
+      cpu2.data[0] = cpu2.progBytes[rampz << 16 | cpu2.dataView.getUint16(30, true)];
+      cpu2.cycles += 2;
+    } else if ((opcode & 65039) === 36870) {
+      const rampz = cpu2.data[91];
+      cpu2.data[(opcode & 496) >> 4] = cpu2.progBytes[rampz << 16 | cpu2.dataView.getUint16(30, true)];
+      cpu2.cycles += 2;
+    } else if ((opcode & 65039) === 36871) {
+      const rampz = cpu2.data[91];
+      const i = cpu2.dataView.getUint16(30, true);
+      cpu2.data[(opcode & 496) >> 4] = cpu2.progBytes[rampz << 16 | i];
+      cpu2.dataView.setUint16(30, i + 1, true);
+      if (i === 65535) {
+        cpu2.data[91] = (rampz + 1) % (cpu2.progBytes.length >> 16);
+      }
+      cpu2.cycles += 2;
+    } else if ((opcode & 64512) === 9216) {
+      const R = cpu2.data[(opcode & 496) >> 4] ^ cpu2.data[opcode & 15 | (opcode & 512) >> 5];
+      cpu2.data[(opcode & 496) >> 4] = R;
+      let sreg = cpu2.data[95] & 225;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 65416) === 776) {
+      const v1 = cpu2.data[((opcode & 112) >> 4) + 16];
+      const v2 = cpu2.data[(opcode & 7) + 16];
+      const R = v1 * v2 << 1;
+      cpu2.dataView.setUint16(0, R, true);
+      cpu2.data[95] = cpu2.data[95] & 252 | (65535 & R ? 0 : 2) | (v1 * v2 & 32768 ? 1 : 0);
+      cpu2.cycles++;
+    } else if ((opcode & 65416) === 896) {
+      const v1 = cpu2.dataView.getInt8(((opcode & 112) >> 4) + 16);
+      const v2 = cpu2.dataView.getInt8((opcode & 7) + 16);
+      const R = v1 * v2 << 1;
+      cpu2.dataView.setInt16(0, R, true);
+      cpu2.data[95] = cpu2.data[95] & 252 | (65535 & R ? 0 : 2) | (v1 * v2 & 32768 ? 1 : 0);
+      cpu2.cycles++;
+    } else if ((opcode & 65416) === 904) {
+      const v1 = cpu2.dataView.getInt8(((opcode & 112) >> 4) + 16);
+      const v2 = cpu2.data[(opcode & 7) + 16];
+      const R = v1 * v2 << 1;
+      cpu2.dataView.setInt16(0, R, true);
+      cpu2.data[95] = cpu2.data[95] & 252 | (65535 & R ? 2 : 0) | (v1 * v2 & 32768 ? 1 : 0);
+      cpu2.cycles++;
+    } else if (opcode === 38153) {
+      const retAddr = cpu2.pc + 1;
+      const sp = cpu2.dataView.getUint16(93, true);
+      const { pc22Bits } = cpu2;
+      cpu2.data[sp] = retAddr & 255;
+      cpu2.data[sp - 1] = retAddr >> 8 & 255;
+      if (pc22Bits) {
+        cpu2.data[sp - 2] = retAddr >> 16 & 255;
+      }
+      cpu2.dataView.setUint16(93, sp - (pc22Bits ? 3 : 2), true);
+      cpu2.pc = cpu2.dataView.getUint16(30, true) - 1;
+      cpu2.cycles += pc22Bits ? 3 : 2;
+    } else if (opcode === 37897) {
+      cpu2.pc = cpu2.dataView.getUint16(30, true) - 1;
+      cpu2.cycles++;
+    } else if ((opcode & 63488) === 45056) {
+      const i = cpu2.readData((opcode & 15 | (opcode & 1536) >> 5) + 32);
+      cpu2.data[(opcode & 496) >> 4] = i;
+    } else if ((opcode & 65039) === 37891) {
+      const d = cpu2.data[(opcode & 496) >> 4];
+      const r = d + 1 & 255;
+      cpu2.data[(opcode & 496) >> 4] = r;
+      let sreg = cpu2.data[95] & 225;
+      sreg |= r ? 0 : 2;
+      sreg |= 128 & r ? 4 : 0;
+      sreg |= 127 === d ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 65038) === 37900) {
+      cpu2.pc = (cpu2.progMem[cpu2.pc + 1] | (opcode & 1) << 16 | (opcode & 496) << 13) - 1;
+      cpu2.cycles += 2;
+    } else if ((opcode & 65039) === 37382) {
+      const r = (opcode & 496) >> 4;
+      const clear = cpu2.data[r];
+      const value = cpu2.readData(cpu2.dataView.getUint16(30, true));
+      cpu2.writeData(cpu2.dataView.getUint16(30, true), value & 255 - clear);
+      cpu2.data[r] = value;
+    } else if ((opcode & 65039) === 37381) {
+      const r = (opcode & 496) >> 4;
+      const set = cpu2.data[r];
+      const value = cpu2.readData(cpu2.dataView.getUint16(30, true));
+      cpu2.writeData(cpu2.dataView.getUint16(30, true), value | set);
+      cpu2.data[r] = value;
+    } else if ((opcode & 65039) === 37383) {
+      const r = cpu2.data[(opcode & 496) >> 4];
+      const R = cpu2.readData(cpu2.dataView.getUint16(30, true));
+      cpu2.writeData(cpu2.dataView.getUint16(30, true), r ^ R);
+      cpu2.data[(opcode & 496) >> 4] = R;
+    } else if ((opcode & 61440) === 57344) {
+      cpu2.data[((opcode & 240) >> 4) + 16] = opcode & 15 | (opcode & 3840) >> 4;
+    } else if ((opcode & 65039) === 36864) {
+      cpu2.cycles++;
+      const value = cpu2.readData(cpu2.progMem[cpu2.pc + 1]);
+      cpu2.data[(opcode & 496) >> 4] = value;
+      cpu2.pc++;
+    } else if ((opcode & 65039) === 36876) {
+      cpu2.cycles++;
+      cpu2.data[(opcode & 496) >> 4] = cpu2.readData(cpu2.dataView.getUint16(26, true));
+    } else if ((opcode & 65039) === 36877) {
+      const x = cpu2.dataView.getUint16(26, true);
+      cpu2.cycles++;
+      cpu2.data[(opcode & 496) >> 4] = cpu2.readData(x);
+      cpu2.dataView.setUint16(26, x + 1, true);
+    } else if ((opcode & 65039) === 36878) {
+      const x = cpu2.dataView.getUint16(26, true) - 1;
+      cpu2.dataView.setUint16(26, x, true);
+      cpu2.cycles++;
+      cpu2.data[(opcode & 496) >> 4] = cpu2.readData(x);
+    } else if ((opcode & 65039) === 32776) {
+      cpu2.cycles++;
+      cpu2.data[(opcode & 496) >> 4] = cpu2.readData(cpu2.dataView.getUint16(28, true));
+    } else if ((opcode & 65039) === 36873) {
+      const y = cpu2.dataView.getUint16(28, true);
+      cpu2.cycles++;
+      cpu2.data[(opcode & 496) >> 4] = cpu2.readData(y);
+      cpu2.dataView.setUint16(28, y + 1, true);
+    } else if ((opcode & 65039) === 36874) {
+      const y = cpu2.dataView.getUint16(28, true) - 1;
+      cpu2.dataView.setUint16(28, y, true);
+      cpu2.cycles++;
+      cpu2.data[(opcode & 496) >> 4] = cpu2.readData(y);
+    } else if ((opcode & 53768) === 32776 && opcode & 7 | (opcode & 3072) >> 7 | (opcode & 8192) >> 8) {
+      cpu2.cycles++;
+      cpu2.data[(opcode & 496) >> 4] = cpu2.readData(cpu2.dataView.getUint16(28, true) + (opcode & 7 | (opcode & 3072) >> 7 | (opcode & 8192) >> 8));
+    } else if ((opcode & 65039) === 32768) {
+      cpu2.cycles++;
+      cpu2.data[(opcode & 496) >> 4] = cpu2.readData(cpu2.dataView.getUint16(30, true));
+    } else if ((opcode & 65039) === 36865) {
+      const z = cpu2.dataView.getUint16(30, true);
+      cpu2.cycles++;
+      cpu2.data[(opcode & 496) >> 4] = cpu2.readData(z);
+      cpu2.dataView.setUint16(30, z + 1, true);
+    } else if ((opcode & 65039) === 36866) {
+      const z = cpu2.dataView.getUint16(30, true) - 1;
+      cpu2.dataView.setUint16(30, z, true);
+      cpu2.cycles++;
+      cpu2.data[(opcode & 496) >> 4] = cpu2.readData(z);
+    } else if ((opcode & 53768) === 32768 && opcode & 7 | (opcode & 3072) >> 7 | (opcode & 8192) >> 8) {
+      cpu2.cycles++;
+      cpu2.data[(opcode & 496) >> 4] = cpu2.readData(cpu2.dataView.getUint16(30, true) + (opcode & 7 | (opcode & 3072) >> 7 | (opcode & 8192) >> 8));
+    } else if (opcode === 38344) {
+      cpu2.data[0] = cpu2.progBytes[cpu2.dataView.getUint16(30, true)];
+      cpu2.cycles += 2;
+    } else if ((opcode & 65039) === 36868) {
+      cpu2.data[(opcode & 496) >> 4] = cpu2.progBytes[cpu2.dataView.getUint16(30, true)];
+      cpu2.cycles += 2;
+    } else if ((opcode & 65039) === 36869) {
+      const i = cpu2.dataView.getUint16(30, true);
+      cpu2.data[(opcode & 496) >> 4] = cpu2.progBytes[i];
+      cpu2.dataView.setUint16(30, i + 1, true);
+      cpu2.cycles += 2;
+    } else if ((opcode & 65039) === 37894) {
+      const value = cpu2.data[(opcode & 496) >> 4];
+      const R = value >>> 1;
+      cpu2.data[(opcode & 496) >> 4] = R;
+      let sreg = cpu2.data[95] & 224;
+      sreg |= R ? 0 : 2;
+      sreg |= value & 1;
+      sreg |= sreg >> 2 & 1 ^ sreg & 1 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 64512) === 11264) {
+      cpu2.data[(opcode & 496) >> 4] = cpu2.data[opcode & 15 | (opcode & 512) >> 5];
+    } else if ((opcode & 65280) === 256) {
+      const r2 = 2 * (opcode & 15);
+      const d2 = 2 * ((opcode & 240) >> 4);
+      cpu2.data[d2] = cpu2.data[r2];
+      cpu2.data[d2 + 1] = cpu2.data[r2 + 1];
+    } else if ((opcode & 64512) === 39936) {
+      const R = cpu2.data[(opcode & 496) >> 4] * cpu2.data[opcode & 15 | (opcode & 512) >> 5];
+      cpu2.dataView.setUint16(0, R, true);
+      cpu2.data[95] = cpu2.data[95] & 252 | (65535 & R ? 0 : 2) | (32768 & R ? 1 : 0);
+      cpu2.cycles++;
+    } else if ((opcode & 65280) === 512) {
+      const R = cpu2.dataView.getInt8(((opcode & 240) >> 4) + 16) * cpu2.dataView.getInt8((opcode & 15) + 16);
+      cpu2.dataView.setInt16(0, R, true);
+      cpu2.data[95] = cpu2.data[95] & 252 | (65535 & R ? 0 : 2) | (32768 & R ? 1 : 0);
+      cpu2.cycles++;
+    } else if ((opcode & 65416) === 768) {
+      const R = cpu2.dataView.getInt8(((opcode & 112) >> 4) + 16) * cpu2.data[(opcode & 7) + 16];
+      cpu2.dataView.setInt16(0, R, true);
+      cpu2.data[95] = cpu2.data[95] & 252 | (65535 & R ? 0 : 2) | (32768 & R ? 1 : 0);
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 37889) {
+      const d = (opcode & 496) >> 4;
+      const value = cpu2.data[d];
+      const R = 0 - value;
+      cpu2.data[d] = R;
+      let sreg = cpu2.data[95] & 192;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= 128 === R ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= R ? 1 : 0;
+      sreg |= 1 & (R | value) ? 32 : 0;
+      cpu2.data[95] = sreg;
+    } else if (opcode === 0) {
+    } else if ((opcode & 64512) === 10240) {
+      const R = cpu2.data[(opcode & 496) >> 4] | cpu2.data[opcode & 15 | (opcode & 512) >> 5];
+      cpu2.data[(opcode & 496) >> 4] = R;
+      let sreg = cpu2.data[95] & 225;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 61440) === 24576) {
+      const R = cpu2.data[((opcode & 240) >> 4) + 16] | (opcode & 15 | (opcode & 3840) >> 4);
+      cpu2.data[((opcode & 240) >> 4) + 16] = R;
+      let sreg = cpu2.data[95] & 225;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 63488) === 47104) {
+      cpu2.writeData((opcode & 15 | (opcode & 1536) >> 5) + 32, cpu2.data[(opcode & 496) >> 4]);
+    } else if ((opcode & 65039) === 36879) {
+      const value = cpu2.dataView.getUint16(93, true) + 1;
+      cpu2.dataView.setUint16(93, value, true);
+      cpu2.data[(opcode & 496) >> 4] = cpu2.data[value];
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 37391) {
+      const value = cpu2.dataView.getUint16(93, true);
+      cpu2.data[value] = cpu2.data[(opcode & 496) >> 4];
+      cpu2.dataView.setUint16(93, value - 1, true);
+      cpu2.cycles++;
+    } else if ((opcode & 61440) === 53248) {
+      const k = (opcode & 2047) - (opcode & 2048 ? 2048 : 0);
+      const retAddr = cpu2.pc + 1;
+      const sp = cpu2.dataView.getUint16(93, true);
+      const { pc22Bits } = cpu2;
+      cpu2.data[sp] = 255 & retAddr;
+      cpu2.data[sp - 1] = retAddr >> 8 & 255;
+      if (pc22Bits) {
+        cpu2.data[sp - 2] = retAddr >> 16 & 255;
+      }
+      cpu2.dataView.setUint16(93, sp - (pc22Bits ? 3 : 2), true);
+      cpu2.pc += k;
+      cpu2.cycles += pc22Bits ? 3 : 2;
+    } else if (opcode === 38152) {
+      const { pc22Bits } = cpu2;
+      const i = cpu2.dataView.getUint16(93, true) + (pc22Bits ? 3 : 2);
+      cpu2.dataView.setUint16(93, i, true);
+      cpu2.pc = (cpu2.data[i - 1] << 8) + cpu2.data[i] - 1;
+      if (pc22Bits) {
+        cpu2.pc |= cpu2.data[i - 2] << 16;
+      }
+      cpu2.cycles += pc22Bits ? 4 : 3;
+    } else if (opcode === 38168) {
+      const { pc22Bits } = cpu2;
+      const i = cpu2.dataView.getUint16(93, true) + (pc22Bits ? 3 : 2);
+      cpu2.dataView.setUint16(93, i, true);
+      cpu2.pc = (cpu2.data[i - 1] << 8) + cpu2.data[i] - 1;
+      if (pc22Bits) {
+        cpu2.pc |= cpu2.data[i - 2] << 16;
+      }
+      cpu2.cycles += pc22Bits ? 4 : 3;
+      cpu2.data[95] |= 128;
+    } else if ((opcode & 61440) === 49152) {
+      cpu2.pc = cpu2.pc + ((opcode & 2047) - (opcode & 2048 ? 2048 : 0));
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 37895) {
+      const d = cpu2.data[(opcode & 496) >> 4];
+      const r = d >>> 1 | (cpu2.data[95] & 1) << 7;
+      cpu2.data[(opcode & 496) >> 4] = r;
+      let sreg = cpu2.data[95] & 224;
+      sreg |= r ? 0 : 2;
+      sreg |= 128 & r ? 4 : 0;
+      sreg |= 1 & d ? 1 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg & 1 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 64512) === 2048) {
+      const val1 = cpu2.data[(opcode & 496) >> 4];
+      const val2 = cpu2.data[opcode & 15 | (opcode & 512) >> 5];
+      let sreg = cpu2.data[95];
+      const R = val1 - val2 - (sreg & 1);
+      cpu2.data[(opcode & 496) >> 4] = R;
+      sreg = sreg & 192 | (!R && sreg >> 1 & 1 ? 2 : 0) | (val2 + (sreg & 1) > val1 ? 1 : 0);
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= (val1 ^ val2) & (val1 ^ R) & 128 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= 1 & (~val1 & val2 | val2 & R | R & ~val1) ? 32 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 61440) === 16384) {
+      const val1 = cpu2.data[((opcode & 240) >> 4) + 16];
+      const val2 = opcode & 15 | (opcode & 3840) >> 4;
+      let sreg = cpu2.data[95];
+      const R = val1 - val2 - (sreg & 1);
+      cpu2.data[((opcode & 240) >> 4) + 16] = R;
+      sreg = sreg & 192 | (!R && sreg >> 1 & 1 ? 2 : 0) | (val2 + (sreg & 1) > val1 ? 1 : 0);
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= (val1 ^ val2) & (val1 ^ R) & 128 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= 1 & (~val1 & val2 | val2 & R | R & ~val1) ? 32 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 65280) === 39424) {
+      const target = ((opcode & 248) >> 3) + 32;
+      const mask = 1 << (opcode & 7);
+      cpu2.writeData(target, cpu2.readData(target) | mask, mask);
+      cpu2.cycles++;
+    } else if ((opcode & 65280) === 39168) {
+      const value = cpu2.readData(((opcode & 248) >> 3) + 32);
+      if (!(value & 1 << (opcode & 7))) {
+        const nextOpcode = cpu2.progMem[cpu2.pc + 1];
+        const skipSize = isTwoWordInstruction(nextOpcode) ? 2 : 1;
+        cpu2.cycles += skipSize;
+        cpu2.pc += skipSize;
+      }
+    } else if ((opcode & 65280) === 39680) {
+      const value = cpu2.readData(((opcode & 248) >> 3) + 32);
+      if (value & 1 << (opcode & 7)) {
+        const nextOpcode = cpu2.progMem[cpu2.pc + 1];
+        const skipSize = isTwoWordInstruction(nextOpcode) ? 2 : 1;
+        cpu2.cycles += skipSize;
+        cpu2.pc += skipSize;
+      }
+    } else if ((opcode & 65280) === 38656) {
+      const i = 2 * ((opcode & 48) >> 4) + 24;
+      const a = cpu2.dataView.getUint16(i, true);
+      const l = opcode & 15 | (opcode & 192) >> 2;
+      const R = a - l;
+      cpu2.dataView.setUint16(i, R, true);
+      let sreg = cpu2.data[95] & 192;
+      sreg |= R ? 0 : 2;
+      sreg |= 32768 & R ? 4 : 0;
+      sreg |= a & ~R & 32768 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= l > a ? 1 : 0;
+      sreg |= 1 & (~a & l | l & R | R & ~a) ? 32 : 0;
+      cpu2.data[95] = sreg;
+      cpu2.cycles++;
+    } else if ((opcode & 65032) === 64512) {
+      if (!(cpu2.data[(opcode & 496) >> 4] & 1 << (opcode & 7))) {
+        const nextOpcode = cpu2.progMem[cpu2.pc + 1];
+        const skipSize = isTwoWordInstruction(nextOpcode) ? 2 : 1;
+        cpu2.cycles += skipSize;
+        cpu2.pc += skipSize;
+      }
+    } else if ((opcode & 65032) === 65024) {
+      if (cpu2.data[(opcode & 496) >> 4] & 1 << (opcode & 7)) {
+        const nextOpcode = cpu2.progMem[cpu2.pc + 1];
+        const skipSize = isTwoWordInstruction(nextOpcode) ? 2 : 1;
+        cpu2.cycles += skipSize;
+        cpu2.pc += skipSize;
+      }
+    } else if (opcode === 38280) {
+    } else if (opcode === 38376) {
+    } else if (opcode === 38392) {
+    } else if ((opcode & 65039) === 37376) {
+      const value = cpu2.data[(opcode & 496) >> 4];
+      const addr = cpu2.progMem[cpu2.pc + 1];
+      cpu2.writeData(addr, value);
+      cpu2.pc++;
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 37388) {
+      cpu2.writeData(cpu2.dataView.getUint16(26, true), cpu2.data[(opcode & 496) >> 4]);
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 37389) {
+      const x = cpu2.dataView.getUint16(26, true);
+      cpu2.writeData(x, cpu2.data[(opcode & 496) >> 4]);
+      cpu2.dataView.setUint16(26, x + 1, true);
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 37390) {
+      const i = cpu2.data[(opcode & 496) >> 4];
+      const x = cpu2.dataView.getUint16(26, true) - 1;
+      cpu2.dataView.setUint16(26, x, true);
+      cpu2.writeData(x, i);
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 33288) {
+      cpu2.writeData(cpu2.dataView.getUint16(28, true), cpu2.data[(opcode & 496) >> 4]);
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 37385) {
+      const i = cpu2.data[(opcode & 496) >> 4];
+      const y = cpu2.dataView.getUint16(28, true);
+      cpu2.writeData(y, i);
+      cpu2.dataView.setUint16(28, y + 1, true);
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 37386) {
+      const i = cpu2.data[(opcode & 496) >> 4];
+      const y = cpu2.dataView.getUint16(28, true) - 1;
+      cpu2.dataView.setUint16(28, y, true);
+      cpu2.writeData(y, i);
+      cpu2.cycles++;
+    } else if ((opcode & 53768) === 33288 && opcode & 7 | (opcode & 3072) >> 7 | (opcode & 8192) >> 8) {
+      cpu2.writeData(cpu2.dataView.getUint16(28, true) + (opcode & 7 | (opcode & 3072) >> 7 | (opcode & 8192) >> 8), cpu2.data[(opcode & 496) >> 4]);
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 33280) {
+      cpu2.writeData(cpu2.dataView.getUint16(30, true), cpu2.data[(opcode & 496) >> 4]);
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 37377) {
+      const z = cpu2.dataView.getUint16(30, true);
+      cpu2.writeData(z, cpu2.data[(opcode & 496) >> 4]);
+      cpu2.dataView.setUint16(30, z + 1, true);
+      cpu2.cycles++;
+    } else if ((opcode & 65039) === 37378) {
+      const i = cpu2.data[(opcode & 496) >> 4];
+      const z = cpu2.dataView.getUint16(30, true) - 1;
+      cpu2.dataView.setUint16(30, z, true);
+      cpu2.writeData(z, i);
+      cpu2.cycles++;
+    } else if ((opcode & 53768) === 33280 && opcode & 7 | (opcode & 3072) >> 7 | (opcode & 8192) >> 8) {
+      cpu2.writeData(cpu2.dataView.getUint16(30, true) + (opcode & 7 | (opcode & 3072) >> 7 | (opcode & 8192) >> 8), cpu2.data[(opcode & 496) >> 4]);
+      cpu2.cycles++;
+    } else if ((opcode & 64512) === 6144) {
+      const val1 = cpu2.data[(opcode & 496) >> 4];
+      const val2 = cpu2.data[opcode & 15 | (opcode & 512) >> 5];
+      const R = val1 - val2;
+      cpu2.data[(opcode & 496) >> 4] = R;
+      let sreg = cpu2.data[95] & 192;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= (val1 ^ val2) & (val1 ^ R) & 128 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= val2 > val1 ? 1 : 0;
+      sreg |= 1 & (~val1 & val2 | val2 & R | R & ~val1) ? 32 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 61440) === 20480) {
+      const val1 = cpu2.data[((opcode & 240) >> 4) + 16];
+      const val2 = opcode & 15 | (opcode & 3840) >> 4;
+      const R = val1 - val2;
+      cpu2.data[((opcode & 240) >> 4) + 16] = R;
+      let sreg = cpu2.data[95] & 192;
+      sreg |= R ? 0 : 2;
+      sreg |= 128 & R ? 4 : 0;
+      sreg |= (val1 ^ val2) & (val1 ^ R) & 128 ? 8 : 0;
+      sreg |= sreg >> 2 & 1 ^ sreg >> 3 & 1 ? 16 : 0;
+      sreg |= val2 > val1 ? 1 : 0;
+      sreg |= 1 & (~val1 & val2 | val2 & R | R & ~val1) ? 32 : 0;
+      cpu2.data[95] = sreg;
+    } else if ((opcode & 65039) === 37890) {
+      const d = (opcode & 496) >> 4;
+      const i = cpu2.data[d];
+      cpu2.data[d] = (15 & i) << 4 | (240 & i) >>> 4;
+    } else if (opcode === 38312) {
+      cpu2.onWatchdogReset();
+    } else if ((opcode & 65039) === 37380) {
+      const r = (opcode & 496) >> 4;
+      const val1 = cpu2.data[r];
+      const val2 = cpu2.data[cpu2.dataView.getUint16(30, true)];
+      cpu2.data[cpu2.dataView.getUint16(30, true)] = val1;
+      cpu2.data[r] = val2;
+    }
+    cpu2.pc = (cpu2.pc + 1) % cpu2.progMem.length;
+    cpu2.cycles++;
+  }
+
+  // node_modules/avr8js/dist/esm/peripherals/adc.js
+  var ADCReference;
+  (function(ADCReference2) {
+    ADCReference2[ADCReference2["AVCC"] = 0] = "AVCC";
+    ADCReference2[ADCReference2["AREF"] = 1] = "AREF";
+    ADCReference2[ADCReference2["Internal1V1"] = 2] = "Internal1V1";
+    ADCReference2[ADCReference2["Internal2V56"] = 3] = "Internal2V56";
+    ADCReference2[ADCReference2["Reserved"] = 4] = "Reserved";
+  })(ADCReference || (ADCReference = {}));
+  var ADCMuxInputType;
+  (function(ADCMuxInputType2) {
+    ADCMuxInputType2[ADCMuxInputType2["SingleEnded"] = 0] = "SingleEnded";
+    ADCMuxInputType2[ADCMuxInputType2["Differential"] = 1] = "Differential";
+    ADCMuxInputType2[ADCMuxInputType2["Constant"] = 2] = "Constant";
+    ADCMuxInputType2[ADCMuxInputType2["Temperature"] = 3] = "Temperature";
+  })(ADCMuxInputType || (ADCMuxInputType = {}));
+  var atmega328Channels = {
+    0: { type: ADCMuxInputType.SingleEnded, channel: 0 },
+    1: { type: ADCMuxInputType.SingleEnded, channel: 1 },
+    2: { type: ADCMuxInputType.SingleEnded, channel: 2 },
+    3: { type: ADCMuxInputType.SingleEnded, channel: 3 },
+    4: { type: ADCMuxInputType.SingleEnded, channel: 4 },
+    5: { type: ADCMuxInputType.SingleEnded, channel: 5 },
+    6: { type: ADCMuxInputType.SingleEnded, channel: 6 },
+    7: { type: ADCMuxInputType.SingleEnded, channel: 7 },
+    8: { type: ADCMuxInputType.Temperature },
+    14: { type: ADCMuxInputType.Constant, voltage: 1.1 },
+    15: { type: ADCMuxInputType.Constant, voltage: 0 }
+  };
+  var fallbackMuxInput = {
+    type: ADCMuxInputType.Constant,
+    voltage: 0
+  };
+  var adcConfig = {
+    ADMUX: 124,
+    ADCSRA: 122,
+    ADCSRB: 123,
+    ADCL: 120,
+    ADCH: 121,
+    DIDR0: 126,
+    adcInterrupt: 42,
+    numChannels: 8,
+    muxInputMask: 15,
+    muxChannels: atmega328Channels,
+    adcReferences: [
+      ADCReference.AREF,
+      ADCReference.AVCC,
+      ADCReference.Reserved,
+      ADCReference.Internal1V1
+    ]
+  };
+
+  // node_modules/avr8js/dist/esm/peripherals/eeprom.js
+  var EERE = 1 << 0;
+  var EEPE = 1 << 1;
+  var EEMPE = 1 << 2;
+  var EERIE = 1 << 3;
+  var EEPM0 = 1 << 4;
+  var EEPM1 = 1 << 5;
+  var EECR_WRITE_MASK = EEPE | EEMPE | EERIE | EEPM0 | EEPM1;
+
+  // node_modules/avr8js/dist/esm/peripherals/gpio.js
+  var INT0 = {
+    EICR: 105,
+    EIMSK: 61,
+    EIFR: 60,
+    index: 0,
+    iscOffset: 0,
+    interrupt: 2
+  };
+  var INT1 = {
+    EICR: 105,
+    EIMSK: 61,
+    EIFR: 60,
+    index: 1,
+    iscOffset: 2,
+    interrupt: 4
+  };
+  var PCINT0 = {
+    PCIE: 0,
+    PCICR: 104,
+    PCIFR: 59,
+    PCMSK: 107,
+    pinChangeInterrupt: 6,
+    mask: 255,
+    offset: 0
+  };
+  var PCINT1 = {
+    PCIE: 1,
+    PCICR: 104,
+    PCIFR: 59,
+    PCMSK: 108,
+    pinChangeInterrupt: 8,
+    mask: 255,
+    offset: 0
+  };
+  var PCINT2 = {
+    PCIE: 2,
+    PCICR: 104,
+    PCIFR: 59,
+    PCMSK: 109,
+    pinChangeInterrupt: 10,
+    mask: 255,
+    offset: 0
+  };
+  var portBConfig = {
+    PIN: 35,
+    DDR: 36,
+    PORT: 37,
+    // Interrupt settings
+    pinChange: PCINT0,
+    externalInterrupts: []
+  };
+  var portCConfig = {
+    PIN: 38,
+    DDR: 39,
+    PORT: 40,
+    // Interrupt settings
+    pinChange: PCINT1,
+    externalInterrupts: []
+  };
+  var portDConfig = {
+    PIN: 41,
+    DDR: 42,
+    PORT: 43,
+    // Interrupt settings
+    pinChange: PCINT2,
+    externalInterrupts: [null, null, INT0, INT1]
+  };
+  var PinState;
+  (function(PinState2) {
+    PinState2[PinState2["Low"] = 0] = "Low";
+    PinState2[PinState2["High"] = 1] = "High";
+    PinState2[PinState2["Input"] = 2] = "Input";
+    PinState2[PinState2["InputPullUp"] = 3] = "InputPullUp";
+  })(PinState || (PinState = {}));
+  var PinOverrideMode;
+  (function(PinOverrideMode2) {
+    PinOverrideMode2[PinOverrideMode2["None"] = 0] = "None";
+    PinOverrideMode2[PinOverrideMode2["Enable"] = 1] = "Enable";
+    PinOverrideMode2[PinOverrideMode2["Set"] = 2] = "Set";
+    PinOverrideMode2[PinOverrideMode2["Clear"] = 3] = "Clear";
+    PinOverrideMode2[PinOverrideMode2["Toggle"] = 4] = "Toggle";
+  })(PinOverrideMode || (PinOverrideMode = {}));
+  var InterruptMode;
+  (function(InterruptMode2) {
+    InterruptMode2[InterruptMode2["LowLevel"] = 0] = "LowLevel";
+    InterruptMode2[InterruptMode2["Change"] = 1] = "Change";
+    InterruptMode2[InterruptMode2["FallingEdge"] = 2] = "FallingEdge";
+    InterruptMode2[InterruptMode2["RisingEdge"] = 3] = "RisingEdge";
+  })(InterruptMode || (InterruptMode = {}));
+  var AVRIOPort = class {
+    constructor(cpu2, portConfig) {
+      var _a, _b, _c, _d;
+      this.cpu = cpu2;
+      this.portConfig = portConfig;
+      this.externalClockListeners = [];
+      this.listeners = [];
+      this.pinValue = 0;
+      this.overrideMask = 255;
+      this.overrideValue = 0;
+      this.lastValue = 0;
+      this.lastDdr = 0;
+      this.lastPin = 0;
+      this.openCollector = 0;
+      cpu2.gpioPorts.add(this);
+      cpu2.gpioByPort[portConfig.PORT] = this;
+      cpu2.writeHooks[portConfig.DDR] = (value) => {
+        const portValue = cpu2.data[portConfig.PORT];
+        cpu2.data[portConfig.DDR] = value;
+        this.writeGpio(portValue, value);
+        this.updatePinRegister(value);
+        return true;
+      };
+      cpu2.writeHooks[portConfig.PORT] = (value) => {
+        const ddrMask = cpu2.data[portConfig.DDR];
+        cpu2.data[portConfig.PORT] = value;
+        this.writeGpio(value, ddrMask);
+        this.updatePinRegister(ddrMask);
+        return true;
+      };
+      cpu2.writeHooks[portConfig.PIN] = (value, oldValue, addr, mask) => {
+        const oldPortValue = cpu2.data[portConfig.PORT];
+        const ddrMask = cpu2.data[portConfig.DDR];
+        const portValue = oldPortValue ^ value & mask;
+        cpu2.data[portConfig.PORT] = portValue;
+        this.writeGpio(portValue, ddrMask);
+        this.updatePinRegister(ddrMask);
+        return true;
+      };
+      const { externalInterrupts } = portConfig;
+      this.externalInts = externalInterrupts.map((externalConfig) => externalConfig ? {
+        address: externalConfig.interrupt,
+        flagRegister: externalConfig.EIFR,
+        flagMask: 1 << externalConfig.index,
+        enableRegister: externalConfig.EIMSK,
+        enableMask: 1 << externalConfig.index
+      } : null);
+      const EICR = new Set(externalInterrupts.map((item) => item === null || item === void 0 ? void 0 : item.EICR));
+      for (const EICRx of EICR) {
+        this.attachInterruptHook(EICRx || 0);
+      }
+      const EIMSK = (_b = (_a = externalInterrupts.find((item) => item && item.EIMSK)) === null || _a === void 0 ? void 0 : _a.EIMSK) !== null && _b !== void 0 ? _b : 0;
+      this.attachInterruptHook(EIMSK, "mask");
+      const EIFR = (_d = (_c = externalInterrupts.find((item) => item && item.EIFR)) === null || _c === void 0 ? void 0 : _c.EIFR) !== null && _d !== void 0 ? _d : 0;
+      this.attachInterruptHook(EIFR, "flag");
+      const { pinChange } = portConfig;
+      this.PCINT = pinChange ? {
+        address: pinChange.pinChangeInterrupt,
+        flagRegister: pinChange.PCIFR,
+        flagMask: 1 << pinChange.PCIE,
+        enableRegister: pinChange.PCICR,
+        enableMask: 1 << pinChange.PCIE
+      } : null;
+      this.interrupts = [...this.externalInts, this.PCINT].filter((interrupt) => interrupt !== null);
+      if (pinChange) {
+        this.attachInterruptHook(pinChange.PCICR, "mask");
+        this.attachInterruptHook(pinChange.PCIFR, "flag");
+      }
+    }
+    addListener(listener) {
+      this.listeners.push(listener);
+    }
+    removeListener(listener) {
+      this.listeners = this.listeners.filter((l) => l !== listener);
+    }
+    /**
+     * Get the state of a given GPIO pin
+     *
+     * @param index Pin index to return from 0 to 7
+     * @returns PinState.Low or PinState.High if the pin is set to output, PinState.Input if the pin is set
+     *   to input, and PinState.InputPullUp if the pin is set to input and the internal pull-up resistor has
+     *   been enabled.
+     */
+    pinState(index) {
+      const ddr = this.cpu.data[this.portConfig.DDR];
+      const port = this.cpu.data[this.portConfig.PORT];
+      const bitMask = 1 << index;
+      const openState = port & bitMask ? PinState.InputPullUp : PinState.Input;
+      const highValue = this.openCollector & bitMask ? openState : PinState.High;
+      if (ddr & bitMask) {
+        return this.lastValue & bitMask ? highValue : PinState.Low;
+      } else {
+        return openState;
+      }
+    }
+    /**
+     * Sets the input value for the given pin. This is the value that
+     * will be returned when reading from the PIN register.
+     */
+    setPin(index, value) {
+      const bitMask = 1 << index;
+      this.pinValue &= ~bitMask;
+      if (value) {
+        this.pinValue |= bitMask;
+      }
+      this.updatePinRegister(this.cpu.data[this.portConfig.DDR]);
+    }
+    /**
+     * Internal method - do not call this directly!
+     * Used by the timer compare output units to override GPIO pins.
+     */
+    timerOverridePin(pin, mode) {
+      const { cpu: cpu2, portConfig } = this;
+      const pinMask = 1 << pin;
+      if (mode === PinOverrideMode.None) {
+        this.overrideMask |= pinMask;
+        this.overrideValue &= ~pinMask;
+      } else {
+        this.overrideMask &= ~pinMask;
+        switch (mode) {
+          case PinOverrideMode.Enable:
+            this.overrideValue &= ~pinMask;
+            this.overrideValue |= cpu2.data[portConfig.PORT] & pinMask;
+            break;
+          case PinOverrideMode.Set:
+            this.overrideValue |= pinMask;
+            break;
+          case PinOverrideMode.Clear:
+            this.overrideValue &= ~pinMask;
+            break;
+          case PinOverrideMode.Toggle:
+            this.overrideValue ^= pinMask;
+            break;
+        }
+      }
+      const ddrMask = cpu2.data[portConfig.DDR];
+      this.writeGpio(cpu2.data[portConfig.PORT], ddrMask);
+      this.updatePinRegister(ddrMask);
+    }
+    updatePinRegister(ddr) {
+      var _a, _b;
+      const newPin = this.pinValue & ~ddr | this.lastValue & ddr;
+      this.cpu.data[this.portConfig.PIN] = newPin;
+      if (this.lastPin !== newPin) {
+        for (let index = 0; index < 8; index++) {
+          if ((newPin & 1 << index) !== (this.lastPin & 1 << index)) {
+            const value = !!(newPin & 1 << index);
+            this.toggleInterrupt(index, value);
+            (_b = (_a = this.externalClockListeners)[index]) === null || _b === void 0 ? void 0 : _b.call(_a, value);
+          }
+        }
+        this.lastPin = newPin;
+      }
+    }
+    toggleInterrupt(pin, risingEdge) {
+      const { cpu: cpu2, portConfig, externalInts, PCINT } = this;
+      const { externalInterrupts, pinChange } = portConfig;
+      const externalConfig = externalInterrupts[pin];
+      const external = externalInts[pin];
+      if (external && externalConfig) {
+        const { EIMSK, index, EICR, iscOffset } = externalConfig;
+        if (cpu2.data[EIMSK] & 1 << index) {
+          const configuration = cpu2.data[EICR] >> iscOffset & 3;
+          let generateInterrupt = false;
+          external.constant = false;
+          switch (configuration) {
+            case InterruptMode.LowLevel:
+              generateInterrupt = !risingEdge;
+              external.constant = true;
+              break;
+            case InterruptMode.Change:
+              generateInterrupt = true;
+              break;
+            case InterruptMode.FallingEdge:
+              generateInterrupt = !risingEdge;
+              break;
+            case InterruptMode.RisingEdge:
+              generateInterrupt = risingEdge;
+              break;
+          }
+          if (generateInterrupt) {
+            cpu2.setInterruptFlag(external);
+          } else if (external.constant) {
+            cpu2.clearInterrupt(external, true);
+          }
+        }
+      }
+      if (pinChange && PCINT && pinChange.mask & 1 << pin) {
+        const { PCMSK } = pinChange;
+        if (cpu2.data[PCMSK] & 1 << pin + pinChange.offset) {
+          cpu2.setInterruptFlag(PCINT);
+        }
+      }
+    }
+    attachInterruptHook(register, registerType = "other") {
+      if (!register) {
+        return;
+      }
+      const { cpu: cpu2 } = this;
+      cpu2.writeHooks[register] = (value) => {
+        if (registerType !== "flag") {
+          cpu2.data[register] = value;
+        }
+        for (const gpio of cpu2.gpioPorts) {
+          for (const interrupt of gpio.interrupts) {
+            if (registerType === "mask" && interrupt.enableRegister === register) {
+              cpu2.updateInterruptEnable(interrupt, value);
+            }
+            if (registerType === "flag" && interrupt.flagRegister === register && !interrupt.constant) {
+              cpu2.clearInterruptByFlag(interrupt, value);
+            }
+          }
+          gpio.checkExternalInterrupts();
+        }
+        return true;
+      };
+    }
+    checkExternalInterrupts() {
+      const { cpu: cpu2 } = this;
+      const { externalInterrupts } = this.portConfig;
+      for (let pin = 0; pin < 8; pin++) {
+        const external = externalInterrupts[pin];
+        if (!external) {
+          continue;
+        }
+        const pinValue = !!(this.lastPin & 1 << pin);
+        const { EIFR, EIMSK, index, EICR, iscOffset, interrupt } = external;
+        if (!(cpu2.data[EIMSK] & 1 << index) || pinValue) {
+          continue;
+        }
+        const configuration = cpu2.data[EICR] >> iscOffset & 3;
+        if (configuration === InterruptMode.LowLevel) {
+          cpu2.queueInterrupt({
+            address: interrupt,
+            flagRegister: EIFR,
+            flagMask: 1 << index,
+            enableRegister: EIMSK,
+            enableMask: 1 << index,
+            constant: true
+          });
+        }
+      }
+    }
+    writeGpio(value, ddr) {
+      const newValue = (value & this.overrideMask | this.overrideValue) & ddr | value & ~ddr;
+      const prevValue = this.lastValue;
+      if (newValue !== prevValue || ddr !== this.lastDdr) {
+        this.lastValue = newValue;
+        this.lastDdr = ddr;
+        for (const listener of this.listeners) {
+          listener(newValue, prevValue);
+        }
+      }
+    }
+  };
+
+  // node_modules/avr8js/dist/esm/peripherals/spi.js
+  var SPCR_SPR1 = 2;
+  var SPCR_SPR0 = 1;
+  var SPSR_SPR_MASK = SPCR_SPR1 | SPCR_SPR0;
+
+  // node_modules/avr8js/dist/esm/peripherals/timer.js
+  var timer01Dividers = {
+    0: 0,
+    1: 1,
+    2: 8,
+    3: 64,
+    4: 256,
+    5: 1024,
+    6: 0,
+    // External clock - see ExternalClockMode
+    7: 0
+    // Ditto
+  };
+  var ExternalClockMode;
+  (function(ExternalClockMode2) {
+    ExternalClockMode2[ExternalClockMode2["FallingEdge"] = 6] = "FallingEdge";
+    ExternalClockMode2[ExternalClockMode2["RisingEdge"] = 7] = "RisingEdge";
+  })(ExternalClockMode || (ExternalClockMode = {}));
+  var defaultTimerBits = {
+    // TIFR bits
+    TOV: 1,
+    OCFA: 2,
+    OCFB: 4,
+    OCFC: 0,
+    // Unused
+    // TIMSK bits
+    TOIE: 1,
+    OCIEA: 2,
+    OCIEB: 4,
+    OCIEC: 0
+    // Unused
+  };
+  var timer0Config = Object.assign({ bits: 8, captureInterrupt: 0, compAInterrupt: 28, compBInterrupt: 30, compCInterrupt: 0, ovfInterrupt: 32, TIFR: 53, OCRA: 71, OCRB: 72, OCRC: 0, ICR: 0, TCNT: 70, TCCRA: 68, TCCRB: 69, TCCRC: 0, TIMSK: 110, dividers: timer01Dividers, compPortA: portDConfig.PORT, compPinA: 6, compPortB: portDConfig.PORT, compPinB: 5, compPortC: 0, compPinC: 0, externalClockPort: portDConfig.PORT, externalClockPin: 4 }, defaultTimerBits);
+  var timer1Config = Object.assign({ bits: 16, captureInterrupt: 20, compAInterrupt: 22, compBInterrupt: 24, compCInterrupt: 0, ovfInterrupt: 26, TIFR: 54, OCRA: 136, OCRB: 138, OCRC: 0, ICR: 134, TCNT: 132, TCCRA: 128, TCCRB: 129, TCCRC: 130, TIMSK: 111, dividers: timer01Dividers, compPortA: portBConfig.PORT, compPinA: 1, compPortB: portBConfig.PORT, compPinB: 2, compPortC: 0, compPinC: 0, externalClockPort: portDConfig.PORT, externalClockPin: 5 }, defaultTimerBits);
+  var timer2Config = Object.assign({ bits: 8, captureInterrupt: 0, compAInterrupt: 14, compBInterrupt: 16, compCInterrupt: 0, ovfInterrupt: 18, TIFR: 55, OCRA: 179, OCRB: 180, OCRC: 0, ICR: 0, TCNT: 178, TCCRA: 176, TCCRB: 177, TCCRC: 0, TIMSK: 112, dividers: {
+    0: 0,
+    1: 1,
+    2: 8,
+    3: 32,
+    4: 64,
+    5: 128,
+    6: 256,
+    7: 1024
+  }, compPortA: portBConfig.PORT, compPinA: 3, compPortB: portDConfig.PORT, compPinB: 3, compPortC: 0, compPinC: 0, externalClockPort: 0, externalClockPin: 0 }, defaultTimerBits);
+  var TimerMode;
+  (function(TimerMode2) {
+    TimerMode2[TimerMode2["Normal"] = 0] = "Normal";
+    TimerMode2[TimerMode2["PWMPhaseCorrect"] = 1] = "PWMPhaseCorrect";
+    TimerMode2[TimerMode2["CTC"] = 2] = "CTC";
+    TimerMode2[TimerMode2["FastPWM"] = 3] = "FastPWM";
+    TimerMode2[TimerMode2["PWMPhaseFrequencyCorrect"] = 4] = "PWMPhaseFrequencyCorrect";
+    TimerMode2[TimerMode2["Reserved"] = 5] = "Reserved";
+  })(TimerMode || (TimerMode = {}));
+  var TOVUpdateMode;
+  (function(TOVUpdateMode2) {
+    TOVUpdateMode2[TOVUpdateMode2["Max"] = 0] = "Max";
+    TOVUpdateMode2[TOVUpdateMode2["Top"] = 1] = "Top";
+    TOVUpdateMode2[TOVUpdateMode2["Bottom"] = 2] = "Bottom";
+  })(TOVUpdateMode || (TOVUpdateMode = {}));
+  var OCRUpdateMode;
+  (function(OCRUpdateMode2) {
+    OCRUpdateMode2[OCRUpdateMode2["Immediate"] = 0] = "Immediate";
+    OCRUpdateMode2[OCRUpdateMode2["Top"] = 1] = "Top";
+    OCRUpdateMode2[OCRUpdateMode2["Bottom"] = 2] = "Bottom";
+  })(OCRUpdateMode || (OCRUpdateMode = {}));
+  var TopOCRA = 1;
+  var TopICR = 2;
+  var OCToggle = 1;
+  var { Normal, PWMPhaseCorrect, CTC, FastPWM, Reserved, PWMPhaseFrequencyCorrect } = TimerMode;
+  var wgmModes8Bit = [
+    /*0*/
+    [Normal, 255, OCRUpdateMode.Immediate, TOVUpdateMode.Max, 0],
+    /*1*/
+    [PWMPhaseCorrect, 255, OCRUpdateMode.Top, TOVUpdateMode.Bottom, 0],
+    /*2*/
+    [CTC, TopOCRA, OCRUpdateMode.Immediate, TOVUpdateMode.Max, 0],
+    /*3*/
+    [FastPWM, 255, OCRUpdateMode.Bottom, TOVUpdateMode.Max, 0],
+    /*4*/
+    [Reserved, 255, OCRUpdateMode.Immediate, TOVUpdateMode.Max, 0],
+    /*5*/
+    [PWMPhaseCorrect, TopOCRA, OCRUpdateMode.Top, TOVUpdateMode.Bottom, OCToggle],
+    /*6*/
+    [Reserved, 255, OCRUpdateMode.Immediate, TOVUpdateMode.Max, 0],
+    /*7*/
+    [FastPWM, TopOCRA, OCRUpdateMode.Bottom, TOVUpdateMode.Top, OCToggle]
+  ];
+  var wgmModes16Bit = [
+    /*0 */
+    [Normal, 65535, OCRUpdateMode.Immediate, TOVUpdateMode.Max, 0],
+    /*1 */
+    [PWMPhaseCorrect, 255, OCRUpdateMode.Top, TOVUpdateMode.Bottom, 0],
+    /*2 */
+    [PWMPhaseCorrect, 511, OCRUpdateMode.Top, TOVUpdateMode.Bottom, 0],
+    /*3 */
+    [PWMPhaseCorrect, 1023, OCRUpdateMode.Top, TOVUpdateMode.Bottom, 0],
+    /*4 */
+    [CTC, TopOCRA, OCRUpdateMode.Immediate, TOVUpdateMode.Max, 0],
+    /*5 */
+    [FastPWM, 255, OCRUpdateMode.Bottom, TOVUpdateMode.Top, 0],
+    /*6 */
+    [FastPWM, 511, OCRUpdateMode.Bottom, TOVUpdateMode.Top, 0],
+    /*7 */
+    [FastPWM, 1023, OCRUpdateMode.Bottom, TOVUpdateMode.Top, 0],
+    /*8 */
+    [PWMPhaseFrequencyCorrect, TopICR, OCRUpdateMode.Bottom, TOVUpdateMode.Bottom, 0],
+    /*9 */
+    [PWMPhaseFrequencyCorrect, TopOCRA, OCRUpdateMode.Bottom, TOVUpdateMode.Bottom, OCToggle],
+    /*10*/
+    [PWMPhaseCorrect, TopICR, OCRUpdateMode.Top, TOVUpdateMode.Bottom, 0],
+    /*11*/
+    [PWMPhaseCorrect, TopOCRA, OCRUpdateMode.Top, TOVUpdateMode.Bottom, OCToggle],
+    /*12*/
+    [CTC, TopICR, OCRUpdateMode.Immediate, TOVUpdateMode.Max, 0],
+    /*13*/
+    [Reserved, 65535, OCRUpdateMode.Immediate, TOVUpdateMode.Max, 0],
+    /*14*/
+    [FastPWM, TopICR, OCRUpdateMode.Bottom, TOVUpdateMode.Top, OCToggle],
+    /*15*/
+    [FastPWM, TopOCRA, OCRUpdateMode.Bottom, TOVUpdateMode.Top, OCToggle]
+  ];
+  function compToOverride(comp) {
+    switch (comp) {
+      case 1:
+        return PinOverrideMode.Toggle;
+      case 2:
+        return PinOverrideMode.Clear;
+      case 3:
+        return PinOverrideMode.Set;
+      default:
+        return PinOverrideMode.Enable;
+    }
+  }
+  var FOCA = 1 << 7;
+  var FOCB = 1 << 6;
+  var FOCC = 1 << 5;
+  var AVRTimer = class {
+    constructor(cpu2, config) {
+      this.cpu = cpu2;
+      this.config = config;
+      this.MAX = this.config.bits === 16 ? 65535 : 255;
+      this.lastCycle = 0;
+      this.ocrA = 0;
+      this.nextOcrA = 0;
+      this.ocrB = 0;
+      this.nextOcrB = 0;
+      this.hasOCRC = this.config.OCRC > 0;
+      this.ocrC = 0;
+      this.nextOcrC = 0;
+      this.ocrUpdateMode = OCRUpdateMode.Immediate;
+      this.tovUpdateMode = TOVUpdateMode.Max;
+      this.icr = 0;
+      this.tcnt = 0;
+      this.tcntNext = 0;
+      this.tcntUpdated = false;
+      this.updateDivider = false;
+      this.countingUp = true;
+      this.divider = 0;
+      this.externalClockRisingEdge = false;
+      this.highByteTemp = 0;
+      this.OVF = {
+        address: this.config.ovfInterrupt,
+        flagRegister: this.config.TIFR,
+        flagMask: this.config.TOV,
+        enableRegister: this.config.TIMSK,
+        enableMask: this.config.TOIE
+      };
+      this.OCFA = {
+        address: this.config.compAInterrupt,
+        flagRegister: this.config.TIFR,
+        flagMask: this.config.OCFA,
+        enableRegister: this.config.TIMSK,
+        enableMask: this.config.OCIEA
+      };
+      this.OCFB = {
+        address: this.config.compBInterrupt,
+        flagRegister: this.config.TIFR,
+        flagMask: this.config.OCFB,
+        enableRegister: this.config.TIMSK,
+        enableMask: this.config.OCIEB
+      };
+      this.OCFC = {
+        address: this.config.compCInterrupt,
+        flagRegister: this.config.TIFR,
+        flagMask: this.config.OCFC,
+        enableRegister: this.config.TIMSK,
+        enableMask: this.config.OCIEC
+      };
+      this.count = (reschedule = true, external = false) => {
+        const { divider, lastCycle, cpu: cpu3 } = this;
+        const { cycles } = cpu3;
+        const delta = cycles - lastCycle;
+        if (divider && delta >= divider || external) {
+          const counterDelta = external ? 1 : Math.floor(delta / divider);
+          this.lastCycle += counterDelta * divider;
+          const val = this.tcnt;
+          const { timerMode, TOP } = this;
+          const phasePwm = timerMode === PWMPhaseCorrect || timerMode === PWMPhaseFrequencyCorrect;
+          const newVal = phasePwm ? this.phasePwmCount(val, counterDelta) : (val + counterDelta) % (TOP + 1);
+          const overflow = val + counterDelta > TOP;
+          if (!this.tcntUpdated) {
+            this.tcnt = newVal;
+            if (!phasePwm) {
+              this.timerUpdated(newVal, val);
+            }
+          }
+          if (!phasePwm) {
+            if (timerMode === FastPWM && overflow) {
+              const { compA, compB } = this;
+              if (compA) {
+                this.updateCompPin(compA, "A", true);
+              }
+              if (compB) {
+                this.updateCompPin(compB, "B", true);
+              }
+            }
+            if (this.ocrUpdateMode == OCRUpdateMode.Bottom && overflow) {
+              this.ocrA = this.nextOcrA;
+              this.ocrB = this.nextOcrB;
+              this.ocrC = this.nextOcrC;
+            }
+            if (overflow && (this.tovUpdateMode == TOVUpdateMode.Top || TOP === this.MAX)) {
+              cpu3.setInterruptFlag(this.OVF);
+            }
+          }
+        }
+        if (this.tcntUpdated) {
+          this.tcnt = this.tcntNext;
+          this.tcntUpdated = false;
+          if (this.tcnt === 0 && this.ocrUpdateMode === OCRUpdateMode.Bottom || this.tcnt === this.TOP && this.ocrUpdateMode === OCRUpdateMode.Top) {
+            this.ocrA = this.nextOcrA;
+            this.ocrB = this.nextOcrB;
+            this.ocrC = this.nextOcrC;
+          }
+        }
+        if (this.updateDivider) {
+          const { CS } = this;
+          const { externalClockPin } = this.config;
+          const newDivider = this.config.dividers[CS];
+          this.lastCycle = newDivider ? this.cpu.cycles : 0;
+          this.updateDivider = false;
+          this.divider = newDivider;
+          if (this.config.externalClockPort && !this.externalClockPort) {
+            this.externalClockPort = this.cpu.gpioByPort[this.config.externalClockPort];
+          }
+          if (this.externalClockPort) {
+            this.externalClockPort.externalClockListeners[externalClockPin] = null;
+          }
+          if (newDivider) {
+            cpu3.addClockEvent(this.count, this.lastCycle + newDivider - cpu3.cycles);
+          } else if (this.externalClockPort && (CS === ExternalClockMode.FallingEdge || CS === ExternalClockMode.RisingEdge)) {
+            this.externalClockPort.externalClockListeners[externalClockPin] = this.externalClockCallback;
+            this.externalClockRisingEdge = CS === ExternalClockMode.RisingEdge;
+          }
+          return;
+        }
+        if (reschedule && divider) {
+          cpu3.addClockEvent(this.count, this.lastCycle + divider - cpu3.cycles);
+        }
+      };
+      this.externalClockCallback = (value) => {
+        if (value === this.externalClockRisingEdge) {
+          this.count(false, true);
+        }
+      };
+      this.updateWGMConfig();
+      this.cpu.readHooks[config.TCNT] = (addr) => {
+        this.count(false);
+        if (this.config.bits === 16) {
+          this.cpu.data[addr + 1] = this.tcnt >> 8;
+        }
+        return this.cpu.data[addr] = this.tcnt & 255;
+      };
+      this.cpu.writeHooks[config.TCNT] = (value) => {
+        this.tcntNext = this.highByteTemp << 8 | value;
+        this.countingUp = true;
+        this.tcntUpdated = true;
+        this.cpu.updateClockEvent(this.count, 0);
+        if (this.divider) {
+          this.timerUpdated(this.tcntNext, this.tcntNext);
+        }
+      };
+      this.cpu.writeHooks[config.OCRA] = (value) => {
+        this.nextOcrA = this.highByteTemp << 8 | value;
+        if (this.ocrUpdateMode === OCRUpdateMode.Immediate) {
+          this.ocrA = this.nextOcrA;
+        }
+      };
+      this.cpu.writeHooks[config.OCRB] = (value) => {
+        this.nextOcrB = this.highByteTemp << 8 | value;
+        if (this.ocrUpdateMode === OCRUpdateMode.Immediate) {
+          this.ocrB = this.nextOcrB;
+        }
+      };
+      if (this.hasOCRC) {
+        this.cpu.writeHooks[config.OCRC] = (value) => {
+          this.nextOcrC = this.highByteTemp << 8 | value;
+          if (this.ocrUpdateMode === OCRUpdateMode.Immediate) {
+            this.ocrC = this.nextOcrC;
+          }
+        };
+      }
+      if (this.config.bits === 16) {
+        this.cpu.writeHooks[config.ICR] = (value) => {
+          this.icr = this.highByteTemp << 8 | value;
+        };
+        const updateTempRegister = (value) => {
+          this.highByteTemp = value;
+        };
+        const updateOCRHighRegister = (value, old, addr) => {
+          this.highByteTemp = value & this.ocrMask >> 8;
+          cpu2.data[addr] = this.highByteTemp;
+          return true;
+        };
+        this.cpu.writeHooks[config.TCNT + 1] = updateTempRegister;
+        this.cpu.writeHooks[config.OCRA + 1] = updateOCRHighRegister;
+        this.cpu.writeHooks[config.OCRB + 1] = updateOCRHighRegister;
+        if (this.hasOCRC) {
+          this.cpu.writeHooks[config.OCRC + 1] = updateOCRHighRegister;
+        }
+        this.cpu.writeHooks[config.ICR + 1] = updateTempRegister;
+      }
+      cpu2.writeHooks[config.TCCRA] = (value) => {
+        this.cpu.data[config.TCCRA] = value;
+        this.updateWGMConfig();
+        return true;
+      };
+      cpu2.writeHooks[config.TCCRB] = (value) => {
+        if (!config.TCCRC) {
+          this.checkForceCompare(value);
+          value &= ~(FOCA | FOCB);
+        }
+        this.cpu.data[config.TCCRB] = value;
+        this.updateDivider = true;
+        this.cpu.clearClockEvent(this.count);
+        this.cpu.addClockEvent(this.count, 0);
+        this.updateWGMConfig();
+        return true;
+      };
+      if (config.TCCRC) {
+        cpu2.writeHooks[config.TCCRC] = (value) => {
+          this.checkForceCompare(value);
+        };
+      }
+      cpu2.writeHooks[config.TIFR] = (value) => {
+        this.cpu.data[config.TIFR] = value;
+        this.cpu.clearInterruptByFlag(this.OVF, value);
+        this.cpu.clearInterruptByFlag(this.OCFA, value);
+        this.cpu.clearInterruptByFlag(this.OCFB, value);
+        return true;
+      };
+      cpu2.writeHooks[config.TIMSK] = (value) => {
+        this.cpu.updateInterruptEnable(this.OVF, value);
+        this.cpu.updateInterruptEnable(this.OCFA, value);
+        this.cpu.updateInterruptEnable(this.OCFB, value);
+      };
+    }
+    reset() {
+      this.divider = 0;
+      this.lastCycle = 0;
+      this.ocrA = 0;
+      this.nextOcrA = 0;
+      this.ocrB = 0;
+      this.nextOcrB = 0;
+      this.ocrC = 0;
+      this.nextOcrC = 0;
+      this.icr = 0;
+      this.tcnt = 0;
+      this.tcntNext = 0;
+      this.tcntUpdated = false;
+      this.countingUp = false;
+      this.updateDivider = true;
+    }
+    get TCCRA() {
+      return this.cpu.data[this.config.TCCRA];
+    }
+    get TCCRB() {
+      return this.cpu.data[this.config.TCCRB];
+    }
+    get TIMSK() {
+      return this.cpu.data[this.config.TIMSK];
+    }
+    get CS() {
+      return this.TCCRB & 7;
+    }
+    get WGM() {
+      const mask = this.config.bits === 16 ? 24 : 8;
+      return (this.TCCRB & mask) >> 1 | this.TCCRA & 3;
+    }
+    get TOP() {
+      switch (this.topValue) {
+        case TopOCRA:
+          return this.ocrA;
+        case TopICR:
+          return this.icr;
+        default:
+          return this.topValue;
+      }
+    }
+    get ocrMask() {
+      switch (this.topValue) {
+        case TopOCRA:
+        case TopICR:
+          return 65535;
+        default:
+          return this.topValue;
+      }
+    }
+    /** Expose the raw value of TCNT, for use by the unit tests */
+    get debugTCNT() {
+      return this.tcnt;
+    }
+    updateWGMConfig() {
+      const { config, WGM } = this;
+      const wgmModes = config.bits === 16 ? wgmModes16Bit : wgmModes8Bit;
+      const TCCRA = this.cpu.data[config.TCCRA];
+      const [timerMode, topValue, ocrUpdateMode, tovUpdateMode, flags] = wgmModes[WGM];
+      this.timerMode = timerMode;
+      this.topValue = topValue;
+      this.ocrUpdateMode = ocrUpdateMode;
+      this.tovUpdateMode = tovUpdateMode;
+      const pwmMode = timerMode === FastPWM || timerMode === PWMPhaseCorrect || timerMode === PWMPhaseFrequencyCorrect;
+      const prevCompA = this.compA;
+      this.compA = TCCRA >> 6 & 3;
+      if (this.compA === 1 && pwmMode && !(flags & OCToggle)) {
+        this.compA = 0;
+      }
+      if (!!prevCompA !== !!this.compA) {
+        this.updateCompA(this.compA ? PinOverrideMode.Enable : PinOverrideMode.None);
+      }
+      const prevCompB = this.compB;
+      this.compB = TCCRA >> 4 & 3;
+      if (this.compB === 1 && pwmMode) {
+        this.compB = 0;
+      }
+      if (!!prevCompB !== !!this.compB) {
+        this.updateCompB(this.compB ? PinOverrideMode.Enable : PinOverrideMode.None);
+      }
+      if (this.hasOCRC) {
+        const prevCompC = this.compC;
+        this.compC = TCCRA >> 2 & 3;
+        if (this.compC === 1 && pwmMode) {
+          this.compC = 0;
+        }
+        if (!!prevCompC !== !!this.compC) {
+          this.updateCompC(this.compC ? PinOverrideMode.Enable : PinOverrideMode.None);
+        }
+      }
+    }
+    phasePwmCount(value, delta) {
+      const { ocrA, ocrB, ocrC, hasOCRC, TOP, MAX, tcntUpdated } = this;
+      if (!value && !TOP) {
+        delta = 0;
+        if (this.ocrUpdateMode === OCRUpdateMode.Top) {
+          this.ocrA = this.nextOcrA;
+          this.ocrB = this.nextOcrB;
+          this.ocrC = this.nextOcrC;
+        }
+      }
+      while (delta > 0) {
+        if (this.countingUp) {
+          value++;
+          if (value === TOP && !tcntUpdated) {
+            this.countingUp = false;
+            if (this.ocrUpdateMode === OCRUpdateMode.Top) {
+              this.ocrA = this.nextOcrA;
+              this.ocrB = this.nextOcrB;
+              this.ocrC = this.nextOcrC;
+            }
+          }
+        } else {
+          value--;
+          if (!value && !tcntUpdated) {
+            this.countingUp = true;
+            this.cpu.setInterruptFlag(this.OVF);
+            if (this.ocrUpdateMode === OCRUpdateMode.Bottom) {
+              this.ocrA = this.nextOcrA;
+              this.ocrB = this.nextOcrB;
+              this.ocrC = this.nextOcrC;
+            }
+          }
+        }
+        if (!tcntUpdated) {
+          if (value === ocrA) {
+            this.cpu.setInterruptFlag(this.OCFA);
+            if (this.compA) {
+              this.updateCompPin(this.compA, "A");
+            }
+          }
+          if (value === ocrB) {
+            this.cpu.setInterruptFlag(this.OCFB);
+            if (this.compB) {
+              this.updateCompPin(this.compB, "B");
+            }
+          }
+          if (hasOCRC && value === ocrC) {
+            this.cpu.setInterruptFlag(this.OCFC);
+            if (this.compC) {
+              this.updateCompPin(this.compC, "C");
+            }
+          }
+        }
+        delta--;
+      }
+      return value & MAX;
+    }
+    timerUpdated(value, prevValue) {
+      const { ocrA, ocrB, ocrC, hasOCRC } = this;
+      const overflow = prevValue > value;
+      if ((prevValue < ocrA || overflow) && value >= ocrA || prevValue < ocrA && overflow) {
+        this.cpu.setInterruptFlag(this.OCFA);
+        if (this.compA) {
+          this.updateCompPin(this.compA, "A");
+        }
+      }
+      if ((prevValue < ocrB || overflow) && value >= ocrB || prevValue < ocrB && overflow) {
+        this.cpu.setInterruptFlag(this.OCFB);
+        if (this.compB) {
+          this.updateCompPin(this.compB, "B");
+        }
+      }
+      if (hasOCRC && ((prevValue < ocrC || overflow) && value >= ocrC || prevValue < ocrC && overflow)) {
+        this.cpu.setInterruptFlag(this.OCFC);
+        if (this.compC) {
+          this.updateCompPin(this.compC, "C");
+        }
+      }
+    }
+    checkForceCompare(value) {
+      if (this.timerMode == TimerMode.FastPWM || this.timerMode == TimerMode.PWMPhaseCorrect || this.timerMode == TimerMode.PWMPhaseFrequencyCorrect) {
+        return;
+      }
+      if (value & FOCA) {
+        this.updateCompPin(this.compA, "A");
+      }
+      if (value & FOCB) {
+        this.updateCompPin(this.compB, "B");
+      }
+      if (this.config.compPortC && value & FOCC) {
+        this.updateCompPin(this.compC, "C");
+      }
+    }
+    updateCompPin(compValue, pinName, bottom = false) {
+      let newValue = PinOverrideMode.None;
+      const invertingMode = compValue === 3;
+      const isSet = this.countingUp === invertingMode;
+      switch (this.timerMode) {
+        case Normal:
+        case CTC:
+          newValue = compToOverride(compValue);
+          break;
+        case FastPWM:
+          if (compValue === 1) {
+            newValue = bottom ? PinOverrideMode.None : PinOverrideMode.Toggle;
+          } else {
+            newValue = invertingMode !== bottom ? PinOverrideMode.Set : PinOverrideMode.Clear;
+          }
+          break;
+        case PWMPhaseCorrect:
+        case PWMPhaseFrequencyCorrect:
+          if (compValue === 1) {
+            newValue = PinOverrideMode.Toggle;
+          } else {
+            newValue = isSet ? PinOverrideMode.Set : PinOverrideMode.Clear;
+          }
+          break;
+      }
+      if (newValue !== PinOverrideMode.None) {
+        if (pinName === "A") {
+          this.updateCompA(newValue);
+        } else if (pinName === "B") {
+          this.updateCompB(newValue);
+        } else {
+          this.updateCompC(newValue);
+        }
+      }
+    }
+    updateCompA(value) {
+      const { compPortA, compPinA } = this.config;
+      const port = this.cpu.gpioByPort[compPortA];
+      port === null || port === void 0 ? void 0 : port.timerOverridePin(compPinA, value);
+    }
+    updateCompB(value) {
+      const { compPortB, compPinB } = this.config;
+      const port = this.cpu.gpioByPort[compPortB];
+      port === null || port === void 0 ? void 0 : port.timerOverridePin(compPinB, value);
+    }
+    updateCompC(value) {
+      const { compPortC, compPinC } = this.config;
+      const port = this.cpu.gpioByPort[compPortC];
+      port === null || port === void 0 ? void 0 : port.timerOverridePin(compPinC, value);
+    }
+  };
+
+  // node_modules/avr8js/dist/esm/peripherals/timer-attiny.js
+  var CTC1 = 1 << 7;
+  var PWM1A = 1 << 6;
+  var PWM1B_BIT = 1 << 6;
+  var FOC1B = 1 << 3;
+  var FOC1A = 1 << 2;
+  var PSR1 = 1 << 1;
+  var attinyTimer1Config = {
+    TCCR1: 80,
+    GTCCR: 76,
+    TCNT1: 79,
+    OCR1A: 78,
+    OCR1B: 75,
+    OCR1C: 77,
+    TIFR: 88,
+    TIMSK: 89,
+    ovfInterrupt: 4,
+    compAInterrupt: 3,
+    compBInterrupt: 9,
+    TOV1: 1 << 2,
+    OCF1A: 1 << 6,
+    OCF1B: 1 << 5,
+    TOIE1: 1 << 2,
+    OCIE1A: 1 << 6,
+    OCIE1B: 1 << 5,
+    compPortB: 56,
+    compPinA: 1,
+    // PB1
+    compPinB: 4,
+    // PB4
+    dividers: {
+      0: 0,
+      1: 1,
+      2: 2,
+      3: 4,
+      4: 8,
+      5: 16,
+      6: 32,
+      7: 64,
+      8: 128,
+      9: 256,
+      10: 512,
+      11: 1024,
+      12: 2048,
+      13: 4096,
+      14: 8192,
+      15: 16384
+    }
+  };
+
+  // node_modules/avr8js/dist/esm/peripherals/twi.js
+  var TWSR_TWPS1 = 2;
+  var TWSR_TWPS0 = 1;
+  var TWSR_TWPS_MASK = TWSR_TWPS1 | TWSR_TWPS0;
+
+  // node_modules/avr8js/dist/esm/peripherals/usart.js
+  var usart0Config = {
+    rxCompleteInterrupt: 36,
+    dataRegisterEmptyInterrupt: 38,
+    txCompleteInterrupt: 40,
+    UCSRA: 192,
+    UCSRB: 193,
+    UCSRC: 194,
+    UBRRL: 196,
+    UBRRH: 197,
+    UDR: 198
+  };
+  var UCSRA_RXC = 128;
+  var UCSRA_TXC = 64;
+  var UCSRA_UDRE = 32;
+  var UCSRA_U2X = 2;
+  var UCSRA_MPCM = 1;
+  var UCSRA_CFG_MASK = UCSRA_U2X;
+  var UCSRB_RXCIE = 128;
+  var UCSRB_TXCIE = 64;
+  var UCSRB_UDRIE = 32;
+  var UCSRB_RXEN = 16;
+  var UCSRB_TXEN = 8;
+  var UCSRB_UCSZ2 = 4;
+  var UCSRB_CFG_MASK = UCSRB_UCSZ2 | UCSRB_RXEN | UCSRB_TXEN;
+  var UCSRC_UPM1 = 32;
+  var UCSRC_UPM0 = 16;
+  var UCSRC_USBS = 8;
+  var UCSRC_UCSZ1 = 4;
+  var UCSRC_UCSZ0 = 2;
+  var rxMasks = {
+    5: 31,
+    6: 63,
+    7: 127,
+    8: 255,
+    9: 255
+  };
+  var AVRUSART = class {
+    constructor(cpu2, config, freqHz) {
+      this.cpu = cpu2;
+      this.config = config;
+      this.freqHz = freqHz;
+      this.onByteTransmit = null;
+      this.onLineTransmit = null;
+      this.onRxComplete = null;
+      this.onConfigurationChange = null;
+      this.rxBusyValue = false;
+      this.rxByte = 0;
+      this.lineBuffer = "";
+      this.RXC = {
+        address: this.config.rxCompleteInterrupt,
+        flagRegister: this.config.UCSRA,
+        flagMask: UCSRA_RXC,
+        enableRegister: this.config.UCSRB,
+        enableMask: UCSRB_RXCIE,
+        constant: true
+      };
+      this.UDRE = {
+        address: this.config.dataRegisterEmptyInterrupt,
+        flagRegister: this.config.UCSRA,
+        flagMask: UCSRA_UDRE,
+        enableRegister: this.config.UCSRB,
+        enableMask: UCSRB_UDRIE
+      };
+      this.TXC = {
+        address: this.config.txCompleteInterrupt,
+        flagRegister: this.config.UCSRA,
+        flagMask: UCSRA_TXC,
+        enableRegister: this.config.UCSRB,
+        enableMask: UCSRB_TXCIE
+      };
+      this.reset();
+      this.cpu.writeHooks[config.UCSRA] = (value, oldValue) => {
+        var _a;
+        cpu2.data[config.UCSRA] = value & (UCSRA_MPCM | UCSRA_U2X);
+        cpu2.clearInterruptByFlag(this.TXC, value);
+        if ((value & UCSRA_CFG_MASK) !== (oldValue & UCSRA_CFG_MASK)) {
+          (_a = this.onConfigurationChange) === null || _a === void 0 ? void 0 : _a.call(this);
+        }
+        return true;
+      };
+      this.cpu.writeHooks[config.UCSRB] = (value, oldValue) => {
+        var _a;
+        cpu2.updateInterruptEnable(this.RXC, value);
+        cpu2.updateInterruptEnable(this.UDRE, value);
+        cpu2.updateInterruptEnable(this.TXC, value);
+        if (value & UCSRB_RXEN && oldValue & UCSRB_RXEN) {
+          cpu2.clearInterrupt(this.RXC);
+        }
+        if (value & UCSRB_TXEN && !(oldValue & UCSRB_TXEN)) {
+          cpu2.setInterruptFlag(this.UDRE);
+        }
+        cpu2.data[config.UCSRB] = value;
+        if ((value & UCSRB_CFG_MASK) !== (oldValue & UCSRB_CFG_MASK)) {
+          (_a = this.onConfigurationChange) === null || _a === void 0 ? void 0 : _a.call(this);
+        }
+        return true;
+      };
+      this.cpu.writeHooks[config.UCSRC] = (value) => {
+        var _a;
+        cpu2.data[config.UCSRC] = value;
+        (_a = this.onConfigurationChange) === null || _a === void 0 ? void 0 : _a.call(this);
+        return true;
+      };
+      this.cpu.readHooks[config.UDR] = () => {
+        var _a;
+        const mask = (_a = rxMasks[this.bitsPerChar]) !== null && _a !== void 0 ? _a : 255;
+        const result = this.rxByte & mask;
+        this.rxByte = 0;
+        this.cpu.clearInterrupt(this.RXC);
+        return result;
+      };
+      this.cpu.writeHooks[config.UDR] = (value) => {
+        if (this.onByteTransmit) {
+          this.onByteTransmit(value);
+        }
+        if (this.onLineTransmit) {
+          const ch = String.fromCharCode(value);
+          if (ch === "\n") {
+            this.onLineTransmit(this.lineBuffer);
+            this.lineBuffer = "";
+          } else {
+            this.lineBuffer += ch;
+          }
+        }
+        this.cpu.addClockEvent(() => {
+          cpu2.setInterruptFlag(this.UDRE);
+          cpu2.setInterruptFlag(this.TXC);
+        }, this.cyclesPerChar);
+        this.cpu.clearInterrupt(this.TXC);
+        this.cpu.clearInterrupt(this.UDRE);
+      };
+      this.cpu.writeHooks[config.UBRRH] = (value) => {
+        var _a;
+        this.cpu.data[config.UBRRH] = value;
+        (_a = this.onConfigurationChange) === null || _a === void 0 ? void 0 : _a.call(this);
+        return true;
+      };
+      this.cpu.writeHooks[config.UBRRL] = (value) => {
+        var _a;
+        this.cpu.data[config.UBRRL] = value;
+        (_a = this.onConfigurationChange) === null || _a === void 0 ? void 0 : _a.call(this);
+        return true;
+      };
+    }
+    reset() {
+      this.cpu.data[this.config.UCSRA] = UCSRA_UDRE;
+      this.cpu.data[this.config.UCSRB] = 0;
+      this.cpu.data[this.config.UCSRC] = UCSRC_UCSZ1 | UCSRC_UCSZ0;
+      this.rxBusyValue = false;
+      this.rxByte = 0;
+      this.lineBuffer = "";
+    }
+    get rxBusy() {
+      return this.rxBusyValue;
+    }
+    writeByte(value, immediate = false) {
+      var _a;
+      const { cpu: cpu2 } = this;
+      if (this.rxBusyValue || !this.rxEnable) {
+        return false;
+      }
+      if (immediate) {
+        this.rxByte = value;
+        cpu2.setInterruptFlag(this.RXC);
+        (_a = this.onRxComplete) === null || _a === void 0 ? void 0 : _a.call(this);
+      } else {
+        this.rxBusyValue = true;
+        cpu2.addClockEvent(() => {
+          this.rxBusyValue = false;
+          this.writeByte(value, true);
+        }, this.cyclesPerChar);
+        return true;
+      }
+    }
+    get cyclesPerChar() {
+      const symbolsPerChar = 1 + this.bitsPerChar + this.stopBits + (this.parityEnabled ? 1 : 0);
+      return (this.UBRR + 1) * this.multiplier * symbolsPerChar;
+    }
+    get UBRR() {
+      const { UBRRH, UBRRL } = this.config;
+      return this.cpu.data[UBRRH] << 8 | this.cpu.data[UBRRL];
+    }
+    get multiplier() {
+      return this.cpu.data[this.config.UCSRA] & UCSRA_U2X ? 8 : 16;
+    }
+    get rxEnable() {
+      return !!(this.cpu.data[this.config.UCSRB] & UCSRB_RXEN);
+    }
+    get txEnable() {
+      return !!(this.cpu.data[this.config.UCSRB] & UCSRB_TXEN);
+    }
+    get baudRate() {
+      return Math.floor(this.freqHz / (this.multiplier * (1 + this.UBRR)));
+    }
+    get bitsPerChar() {
+      const ucsz = (this.cpu.data[this.config.UCSRC] & (UCSRC_UCSZ1 | UCSRC_UCSZ0)) >> 1 | this.cpu.data[this.config.UCSRB] & UCSRB_UCSZ2;
+      switch (ucsz) {
+        case 0:
+          return 5;
+        case 1:
+          return 6;
+        case 2:
+          return 7;
+        case 3:
+          return 8;
+        default:
+        // 4..6 are reserved
+        case 7:
+          return 9;
+      }
+    }
+    get stopBits() {
+      return this.cpu.data[this.config.UCSRC] & UCSRC_USBS ? 2 : 1;
+    }
+    get parityEnabled() {
+      return this.cpu.data[this.config.UCSRC] & UCSRC_UPM1 ? true : false;
+    }
+    get parityOdd() {
+      return this.cpu.data[this.config.UCSRC] & UCSRC_UPM0 ? true : false;
+    }
+  };
+
+  // node_modules/avr8js/dist/esm/peripherals/usi.js
+  var USIDC = 1 << 4;
+  var USIPF = 1 << 5;
+  var USIOIF = 1 << 6;
+  var USISIF = 1 << 7;
+  var USITC = 1 << 0;
+  var USICLK = 1 << 1;
+  var USICS0 = 1 << 2;
+  var USICS1 = 1 << 3;
+  var USIWM0 = 1 << 4;
+  var USIWM1 = 1 << 5;
+  var USIOIE = 1 << 6;
+  var USISIE = 1 << 7;
+
+  // node_modules/avr8js/dist/esm/peripherals/watchdog.js
+  var WDTCSR_WDP3 = 32;
+  var WDTCSR_WDE = 8;
+  var WDTCSR_WDP2 = 4;
+  var WDTCSR_WDP1 = 2;
+  var WDTCSR_WDP0 = 1;
+  var WDTCSR_WDP210 = WDTCSR_WDP2 | WDTCSR_WDP1 | WDTCSR_WDP0;
+  var WDTCSR_PROTECT_MASK = WDTCSR_WDE | WDTCSR_WDP3 | WDTCSR_WDP210;
+
+  // web/avr.js
+  var HZ = 16e6;
+  var US = 16;
+  function makeUno(hex, onLine) {
+    const flash = new Uint8Array(32768);
+    for (const line of hex.split("\n")) {
+      if (line[0] !== ":" || line.substr(7, 2) !== "00") continue;
+      const n = parseInt(line.substr(1, 2), 16), addr = parseInt(line.substr(3, 4), 16);
+      for (let i = 0; i < n; i++) flash[addr + i] = parseInt(line.substr(9 + i * 2, 2), 16);
+    }
+    const cpu2 = new CPU(new Uint16Array(flash.buffer));
+    [timer0Config, timer1Config, timer2Config].forEach((c) => new AVRTimer(cpu2, c));
+    const B = new AVRIOPort(cpu2, portBConfig), C = new AVRIOPort(cpu2, portCConfig), D = new AVRIOPort(cpu2, portDConfig);
+    const usart = new AVRUSART(cpu2, usart0Config, HZ);
+    let buf = "";
+    usart.onByteTransmit = (b) => {
+      if (b === 10) {
+        onLine(buf);
+        buf = "";
+      } else if (b !== 13) buf += String.fromCharCode(b);
+    };
+    return {
+      cpu: cpu2,
+      B,
+      C,
+      D,
+      high: (port, bit) => port.pinState(bit) === PinState.High,
+      run(seconds) {
+        const end = cpu2.cycles + seconds * HZ;
+        while (cpu2.cycles < end) {
+          avrInstruction(cpu2);
+          cpu2.tick();
+        }
+      }
+    };
+  }
+  function attachSonar(uno2, measure, onPing) {
+    const { cpu: cpu2, B } = uno2;
+    let trig = false, rise = 0, busy = false, seed = 7;
+    const noise = () => (seed = seed * 48271 % 2147483647) / 2147483647 - 0.5;
+    B.addListener(() => {
+      const t = uno2.high(B, 1);
+      if (t === trig) return;
+      trig = t;
+      if (t) {
+        rise = cpu2.cycles;
+        return;
+      }
+      if (busy || cpu2.cycles - rise < 9 * US) return;
+      busy = true;
+      const d = measure();
+      const width = d === null || d > 400 ? 38e3 : Math.round((d + noise() * 0.6) * 58);
+      cpu2.addClockEvent(() => {
+        B.setPin(2, true);
+        cpu2.addClockEvent(() => {
+          B.setPin(2, false);
+          busy = false;
+          onPing(width);
+        }, width * US);
+      }, 450 * US);
+    });
+  }
+  function attachBuzzer(uno2) {
+    const { cpu: cpu2, B } = uno2, beeps = [];
+    let level = false, lastEdge = -1e12;
+    B.addListener(() => {
+      const b = uno2.high(B, 0);
+      if (b === level) return;
+      level = b;
+      lastEdge = cpu2.cycles;
+      const now = cpu2.cycles / HZ, last = beeps[beeps.length - 1];
+      if (!last || now - last.end > 3e-3) beeps.push({ start: now, end: now, edges: 1 });
+      else {
+        last.end = now;
+        last.edges++;
+      }
+    });
+    return {
+      beeps,
+      freq() {
+        const l = beeps[beeps.length - 1];
+        if (!l || cpu2.cycles - lastEdge > 3e-3 * HZ) return 0;
+        const d = l.end - l.start;
+        return d > 2e-3 ? Math.round((l.edges - 1) / d / 2 / 100) * 100 : 1800;
+      }
+    };
+  }
+
+  // web/parts.js
+  var MONO = "ui-monospace, Menlo, Consolas, monospace";
+  var SANS = "system-ui, Segoe UI, Roboto, sans-serif";
+  function kit(g2) {
+    const box2 = (x, y, w, h, fill, r = 6, stroke, lw = 1) => {
+      g2.beginPath();
+      g2.roundRect(x, y, w, h, r);
+      g2.fillStyle = fill;
+      g2.fill();
+      if (stroke) {
+        g2.strokeStyle = stroke;
+        g2.lineWidth = lw;
+        g2.stroke();
+      }
+    };
+    const text2 = (s, x, y, size = 14, color = "#cbd5e1", align = "left", font = SANS, weight = 400) => {
+      g2.font = `${weight} ${size}px ${font}`;
+      g2.fillStyle = color;
+      g2.textAlign = align;
+      g2.textBaseline = "middle";
+      g2.fillText(s, x, y);
+    };
+    const lin2 = (x0, y0, x1, y1, ...c) => {
+      const l = g2.createLinearGradient(x0, y0, x1, y1);
+      c.forEach((v, i) => l.addColorStop(i / (c.length - 1), v));
+      return l;
+    };
+    const rad2 = (x, y, r, ...c) => {
+      const l = g2.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.05, x, y, r);
+      c.forEach((v, i) => l.addColorStop(i / (c.length - 1), v));
+      return l;
+    };
+    const circle2 = (x, y, r, fill) => {
+      g2.beginPath();
+      g2.arc(x, y, r, 0, 7);
+      g2.fillStyle = fill;
+      g2.fill();
+    };
+    const shadow2 = (fn) => {
+      g2.save();
+      g2.shadowColor = "rgba(0,0,0,.55)";
+      g2.shadowBlur = 14;
+      g2.shadowOffsetY = 6;
+      fn();
+      g2.restore();
+    };
+    function wire2(a, b, color, sag = 40, bend = 0) {
+      const path = () => {
+        g2.beginPath();
+        g2.moveTo(...a);
+        g2.bezierCurveTo(a[0] + bend, a[1] + sag, b[0] + bend, b[1] + sag, ...b);
+      };
+      g2.lineCap = "round";
+      path();
+      g2.strokeStyle = "rgba(0,0,0,.35)";
+      g2.lineWidth = 6;
+      g2.stroke();
+      path();
+      g2.strokeStyle = color;
+      g2.lineWidth = 4;
+      g2.stroke();
+      path();
+      g2.strokeStyle = "rgba(255,255,255,.25)";
+      g2.lineWidth = 1;
+      g2.stroke();
+      for (const [x, y] of [a, b]) box2(x - 4, y - 6, 8, 12, "#111", 2);
+    }
+    const header = (x, y, n, gap = 11) => {
+      box2(x - 6, y - 6, n * gap + 1, 12, "#15171a", 1);
+      for (let i = 0; i < n; i++) box2(x + i * gap - 2, y - 2, 4, 4, "#c9a94a", 0);
+    };
+    function uno2(x, y) {
+      shadow2(() => box2(x, y, 250, 180, lin2(x, y, x + 250, y + 180, "#0b8e96", "#066a72"), 10));
+      for (const [hx, hy] of [[14, 14], [236, 60], [14, 166], [236, 150]]) {
+        circle2(x + hx, y + hy, 6, "#c9ccd1");
+        circle2(x + hx, y + hy, 3.5, "#0b1220");
+      }
+      box2(x - 16, y + 22, 56, 40, lin2(x, y + 22, x, y + 62, "#f1f3f5", "#8b939c", "#d5d9de"), 3);
+      box2(x - 10, y + 124, 52, 36, lin2(x, y + 124, x, y + 160, "#3a3f45", "#0c0d0f"), 4);
+      header(x + 72, y + 12, 16);
+      header(x + 100, y + 168, 6);
+      header(x + 176, y + 168, 6);
+      const pins = {};
+      ["13", "12", "11", "10", "9", "8", "7", "6", "5", "4", "3", "2", "1", "0"].forEach((n, i) => {
+        const px = x + 94 + i * 11;
+        pins[n] = [px, y + 12];
+        g2.save();
+        g2.translate(px, y + 28);
+        g2.rotate(-Math.PI / 2);
+        text2(n, 0, 0, 7, "#e6fbff", "center", MONO, 700);
+        g2.restore();
+      });
+      ["3V3", "5V", "GND", "GND2", "VIN"].forEach((n, i) => {
+        const px = x + 111 + i * 11;
+        pins[n] = [px, y + 168];
+      });
+      ["3V3", "5V", "GND", "GND", "VIN"].forEach((n, i) => {
+        g2.save();
+        g2.translate(x + 111 + i * 11, y + 152);
+        g2.rotate(-Math.PI / 2);
+        text2(n, 0, 0, 7, "#e6fbff", "center", MONO);
+        g2.restore();
+      });
+      for (let i = 0; i < 6; i++) pins["A" + i] = [x + 176 + i * 11, y + 168];
+      for (let i = 0; i < 14; i++) {
+        box2(x + 108 + i * 8.6, y + 92, 3, 8, "#d9dde2", 0);
+        box2(x + 108 + i * 8.6, y + 128, 3, 8, "#d9dde2", 0);
+      }
+      shadow2(() => box2(x + 104, y + 98, 124, 32, lin2(x, y + 98, x, y + 130, "#33363c", "#101114"), 2));
+      circle2(x + 112, y + 114, 3, "#000");
+      text2("ATMEGA328P-PU", x + 171, y + 114, 10, "#9aa0a8", "center", MONO);
+      box2(x + 54, y + 92, 14, 40, lin2(x + 54, y, x + 68, y, "#eef0f2", "#9aa1a9"), 7);
+      for (const cx of [50, 72]) {
+        circle2(x + cx, y + 148, 10, rad2(x + cx, y + 148, 10, "#f2f4f6", "#6b737c"));
+        box2(x + cx - 10, y + 147, 20, 2, "#333", 0);
+      }
+      box2(x + 56, y + 22, 26, 26, "#14161a", 2);
+      box2(x + 52, y + 68, 18, 14, "#c0392b", 3);
+      circle2(x + 61, y + 75, 4, "#eee");
+      text2("ARDUINO", x + 158, y + 56, 19, "#fff", "center", SANS, 800);
+      text2("UNO  R3", x + 158, y + 74, 11, "#dff", "center", SANS, 700);
+      circle2(x + 228, y + 82, 3, "#3dff7a");
+      text2("ON", x + 216, y + 82, 7, "#fff", "right", MONO);
+      return pins;
+    }
+    function sonar2(cx, cy, s = 1) {
+      g2.save();
+      g2.translate(cx, cy);
+      g2.scale(s, s);
+      shadow2(() => box2(-80, -37, 160, 74, lin2(0, -37, 0, 37, "#1c63ad", "#0f3f74"), 4));
+      for (const ex of [-46, 46]) {
+        circle2(ex, -4, 31, lin2(ex - 31, -35, ex + 31, 27, "#f4f6f8", "#6d757f", "#c3c9d0"));
+        circle2(ex, -4, 25, "#23272d");
+        circle2(ex, -4, 22, rad2(ex, -4, 22, "#8d949d", "#2a2e34"));
+        for (let i = -18; i <= 18; i += 4.5) for (let j = -18; j <= 18; j += 4.5) if (i * i + j * j < 340) circle2(ex + i, -4 + j, 1.1, "#15181c");
+        circle2(ex, -4, 6, rad2(ex, -4, 6, "#d5dae0", "#4a5058"));
+      }
+      box2(-9, -30, 18, 8, "#c8cdd3", 3);
+      text2("HC-SR04", 0, -14, 8, "#fff", "center", SANS, 700);
+      text2("T", -76, 26, 8, "#fff", "left");
+      text2("R", 73, 26, 8, "#fff", "left");
+      for (let i = 0; i < 4; i++) box2(-19 + i * 11, 36, 4, 12, "#d8b75a", 1);
+      ["Vcc", "Trig", "Echo", "Gnd"].forEach((n, i) => text2(n, -17 + i * 11, 30, 5.5, "#fff", "center", MONO));
+      g2.restore();
+      return { VCC: [cx - 17 * s, cy + 46 * s], TRIG: [cx - 6 * s, cy + 46 * s], ECHO: [cx + 5 * s, cy + 46 * s], GND: [cx + 16 * s, cy + 46 * s] };
+    }
+    function led2(x, y, color, on) {
+      const [hi, mid, off] = { red: ["#ffd0d0", "#ff2b2b", "#6e1c22"], yellow: ["#fff8c4", "#ffd000", "#7a6418"], green: ["#d2ffe0", "#14e05a", "#14582f"] }[color];
+      g2.strokeStyle = "#b9bfc6";
+      g2.lineWidth = 2.5;
+      g2.beginPath();
+      g2.moveTo(x - 6, y + 10);
+      g2.lineTo(x - 6, y + 34);
+      g2.moveTo(x + 6, y + 10);
+      g2.lineTo(x + 6, y + 30);
+      g2.stroke();
+      if (on) {
+        const h = g2.createRadialGradient(x, y - 6, 4, x, y - 6, 46);
+        h.addColorStop(0, mid + "aa");
+        h.addColorStop(1, mid + "00");
+        circle2(x, y - 6, 46, h);
+      }
+      g2.beginPath();
+      g2.moveTo(x - 13, y + 12);
+      g2.lineTo(x - 13, y - 8);
+      g2.arc(x, y - 8, 13, Math.PI, 0);
+      g2.lineTo(x + 13, y + 12);
+      g2.closePath();
+      g2.fillStyle = on ? rad2(x, y - 8, 22, hi, mid, mid) : rad2(x, y - 8, 22, mid, off, off);
+      g2.fill();
+      box2(x - 15, y + 9, 30, 6, on ? mid : off, 2);
+      circle2(x - 5, y - 12, 3.5, "rgba(255,255,255,.65)");
+    }
+    function resistor2(x, y) {
+      g2.strokeStyle = "#b9bfc6";
+      g2.lineWidth = 2;
+      g2.beginPath();
+      g2.moveTo(x, y - 24);
+      g2.lineTo(x, y + 24);
+      g2.stroke();
+      box2(x - 7, y - 15, 14, 30, lin2(x - 7, y, x + 7, y, "#a88a5c", "#ead2a4", "#a88a5c"), 6);
+      [["#c62828", -10], ["#c62828", -4], ["#6d3a1a", 2], ["#c9a227", 9]].forEach(([c, dy]) => box2(x - 7, y + dy, 14, 3, c, 0));
+    }
+    function buzzer2(x, y, freq) {
+      shadow2(() => circle2(x, y, 30, rad2(x, y, 34, "#4a4e55", "#0b0c0e")));
+      circle2(x, y, 8, "#000");
+      circle2(x, y, 27, "rgba(255,255,255,.04)");
+      text2("+", x - 17, y - 8, 14, "#aab", "center", MONO, 700);
+      if (freq) for (const r of [40, 52]) {
+        g2.beginPath();
+        g2.arc(x, y, r, -0.7, 0.7);
+        g2.strokeStyle = "#e879f9";
+        g2.lineWidth = 3;
+        g2.stroke();
+      }
+      text2(freq ? `${freq} Hz` : "BUZZER", x, y + 44, 11, freq ? "#f0abfc" : "#cbd5e1", "center", MONO);
+    }
+    function bench2(x, y, w, h) {
+      box2(x, y, w, h, lin2(x, y, x, y + h, "#5a3d28", "#3b2718"), 14);
+      g2.save();
+      g2.beginPath();
+      g2.roundRect(x, y, w, h, 14);
+      g2.clip();
+      g2.strokeStyle = "rgba(0,0,0,.18)";
+      g2.lineWidth = 1.5;
+      for (let i = 8; i < h; i += 13) {
+        g2.beginPath();
+        for (let px = x; px <= x + w; px += 20) g2.lineTo(px, y + i + Math.sin((px + i * 37) / 90) * 3);
+        g2.stroke();
+      }
+      g2.restore();
+    }
+    function breadboard2(x, y, w, h) {
+      shadow2(() => box2(x, y, w, h, lin2(x, y, x, y + h, "#f4f2ea", "#d9d6ca"), 6));
+      box2(x + 10, y + h / 2 - 3, w - 20, 6, "#c4c0b2", 3);
+      box2(x + 10, y + 8, w - 20, 2, "#d33", 0);
+      box2(x + 10, y + h - 10, w - 20, 2, "#26c", 0);
+      for (let px = x + 14; px < x + w - 10; px += 11) for (let py = y + 18; py < y + h - 14; py += 11)
+        if (Math.abs(py - y - h / 2) > 8) box2(px, py, 3.5, 3.5, "#6f6c63", 1);
+    }
+    return { box: box2, text: text2, lin: lin2, rad: rad2, circle: circle2, shadow: shadow2, wire: wire2, header, uno: uno2, sonar: sonar2, led: led2, resistor: resistor2, buzzer: buzzer2, bench: bench2, breadboard: breadboard2 };
+  }
+
+  // build/parking_sensor.hex
+  var parking_sensor_default = ":100000000C9464000C948C000C948C000C948C0068\r\n:100010000C948C000C948C000C948C000C94D108E3\r\n:100020000C948C000C948C000C948C000C948C0020\r\n:100030000C948C000C948C000C948C000C948C0010\r\n:100040000C947E090C948C000C9440050C94720561\r\n:100050000C948C000C948C000C948C000C948C00F0\r\n:100060000C948C000C948C0002000000080002012B\r\n:10007000000003040700000000000000000102046B\r\n:10008000081020408001020408102001020408101A\r\n:100090002004040404040404040202020202020311\r\n:1000A00003030303030000000023002600290000CF\r\n:1000B000000000250028002B00000000002400277D\r\n:1000C000002A00006802A20511241FBECFEFD8E06D\r\n:1000D000DEBFCDBF11E0A0E0B1E0EEE0FDE102C087\r\n:1000E00005900D92A235B107D9F722E0A2E5B1E063\r\n:1000F00001C01D92A532B207E1F710E0C4E6D0E0DE\r\n:1001000004C02197FE010E94840BC236D107C9F7B3\r\n:100110000E946F090C94850E0C940000CF92DF9220\r\n:10012000EF92FF920F931F93E82FF92F05C0015014\r\n:1001300011092109310961F1908196239417B9F3CE\r\n:1001400005C0015011092109310911F1908196234F\r\n:100150009413F7CFC12CD12CE12CF12C0AC08FEFD6\r\n:10016000C81AD80AE80AF80A0C151D052E053F051D\r\n:1001700079F080818623841791F36C2D7D2D8E2D4F\r\n:100180009F2D1F910F91FF90EF90DF90CF900895DA\r\n:1001900060E070E080E090E01F910F91FF90EF90A1\r\n:1001A000DF90CF90089560E089E00E94D10A82E05C\r\n:1001B00090E00E94260A61E089E00E94D10A8AE06C\r\n:1001C00090E00E94260A60E089E00E94D10A20E3C4\r\n:1001D00035E740E050E061E08AE00E94FF0A2FEF3F\r\n:1001E0003FEFA901611571058105910551F0635E2D\r\n:1001F0007F4F8F4F9F4F2AE330E040E050E00E9456\r\n:10020000380BCA01B901089561E089E00E94950A9E\r\n:1002100060E08AE00E94950A61E088E00E94950A09\r\n:1002200061E082E00E94950A61E083E00E94950A05\r\n:1002300061E084E00E94950A20E042E060E182E50E\r\n:1002400091E00E94420326E040E855E260E070E061\r\n:100250008AE691E00C94DE04BF92CF92DF92EF9297\r\n:10026000FF920F931F93CF93DF93CDB7DEB76197C4\r\n:100270000FB6F894DEBF0FBECDBF182F092FC62EC4\r\n:10028000B72E40E060E082E591E00E9429030F93E1\r\n:100290001F9381E0E82E81E0F82EFF92EF921F92EB\r\n:1002A00091E1D92EDF928E010F5F1F4F1F930F93A5\r\n:1002B0000E94A00BB80182E591E00E940B0641E08C\r\n:1002C00060E082E591E00E942903BF92CF92FF9205\r\n:1002D000EF921F92DF921F930F930E94A00BB80121\r\n:1002E00082E591E00E940B060FB6F894DEBF0FBEC8\r\n:1002F000CDBF61960FB6F894DEBF0FBECDBFDF91C4\r\n:10030000CF911F910F91FF90EF90DF90CF90BF9012\r\n:1003100008954F925F926F927F92AF92BF92CF9269\r\n:10032000DF92EF92FF920F931F93CF93DF93CDB79E\r\n:10033000DEB761970FB6F894DEBF0FBECDBF0E9447\r\n:10034000D3002B013C0177FC63C08EE148165104B9\r\n:10035000610471040CF45FC011E0D301C2014E9737\r\n:10036000A109B10986349105A105B10508F010E095\r\n:1003700000E0602F82E00E94D10A612F83E00E949A\r\n:10038000D10A61E06127011160E084E00E94D10A96\r\n:10039000CE0101967C0177FC40C07F926F925F9204\r\n:1003A0004F928AE191E09F938F931F9281E18F9307\r\n:1003B000FF92EF920E94A00B0FB6F894DEBF0FBE23\r\n:1003C000CDBF67E071E0011106C062E171E011117B\r\n:1003D00002C06DE071E0C7010E942C01B7018AE6FE\r\n:1003E00091E00E9417069AE04916510461047104D5\r\n:1003F000C8F420E030E0A90160ED77E088E00E94D9\r\n:100400002E0666E970E080E090E00E94ED0943C0AE\r\n:1004100000E010E0AECF01E0FCCF67E271E00E94A7\r\n:10042000990BCFCF002371F02CE330E040E050E097\r\n:1004300060ED77E088E00E942E066CE870E080E0D6\r\n:1004400090E0E3CF1123E1F120E530E040E050E01F\r\n:1004500060EB74E088E00E942E061F921F9282E0FB\r\n:100460008F9388E58F938CEDA82EB12CC12CD12CC5\r\n:1004700014E6E12EF12C00E010E02EE130E040E047\r\n:1004800050E0C301B2010E942D090E94ED090F90B6\r\n:100490000F900F900F9061960FB6F894DEBF0FBECD\r\n:1004A000CDBFDF91CF911F910F91FF90EF90DF9023\r\n:1004B000CF90BF90AF907F906F905F904F900895D6\r\n:1004C00088E00E94BC0868EC70E080E090E09DCF7E\r\n:1004D000CF92EF920F938EE0C82E97E0E92E06E0C0\r\n:1004E00025E04BE06CE082E591E00E94DE030F9195\r\n:1004F000EF90CF90089590E080E008950895CF9315\r\n:10050000DF93EC0160E08E810E94D10A81E090E0EF\r\n:100510000E94260A61E08E810E94D10A81E090E06B\r\n:100520000E94260A60E08E810E94D10A84E690E053\r\n:10053000DF91CF910C94260ACF92DF92EF92FF9237\r\n:100540000F931F93CF93DF936C017C0187E0E80E3C\r\n:10055000F11CD0E0C0E0062F10E0B8010C2E02C064\r\n:10056000759567950A94E2F76170F70181917F01B3\r\n:100570000E94D10A2196C430D10579F7C601DF91D6\r\n:10058000CF911F910F91FF90EF90DF90CF900C943F\r\n:100590007F02CF92DF92EF92FF920F931F93CF9340\r\n:1005A000DF936C017C0187E0E80EF11CD0E0C0E035\r\n:1005B000062F10E0B8010C2E02C0759567950A94BD\r\n:1005C000E2F76170F70181917F010E94D10A2196C3\r\n:1005D000C830D10579F7C601DF91CF911F910F91F6\r\n:1005E000FF90EF90DF90CF900C947F021F93CF93FA\r\n:1005F000DF93EC01162F642F8C810E94D10A8D812C\r\n:100600008F3F19F060E00E94D10A8F85612F84FF2F\r\n:1006100006C0CE01DF91CF911F910C94C90270E00A\r\n:1006200084E0759567958A95E1F7CE010E949C025A\r\n:10063000612FCE01DF91CF911F910C949C0240E07D\r\n:100640000C94F60261E00E941F0380ED97E00C9489\r\n:10065000260A443008F043E0FC012389421710F0D9\r\n:100660004FEF420FFC01E40FF11D2489620F606817\r\n:100670000C941F03FC016089262F2460208B6C6082\r\n:100680000C941F030F931F93CF93DF93EC01423021\r\n:1006900018F08F8588608F874B8B1C8A80E48D8B48\r\n:1006A0006E8B605C6F8B222329F0413019F48F85AB\r\n:1006B00084608F8761E08C810E94950A8D818F3FD5\r\n:1006C00019F061E00E94950A61E08E810E94950A0E\r\n:1006D0008E0198012C1B3D0B8F8584FD0DC084E09D\r\n:1006E00090E00F5F1F4F281739074CF461E0F801C5\r\n:1006F00086810E94950AEDCF88E090E0F2CF80E5F8\r\n:1007000093EC0E94260A60E08C810E94D10A60E08E\r\n:100710008E810E94D10A8D818F3F19F060E00E9486\r\n:10072000D10A6F8564FD33C063E0CE010E949C0254\r\n:1007300084E991E10E94260A63E0CE010E949C02B6\r\n:1007400084E991E10E94260A63E0CE010E949C02A6\r\n:1007500086E990E00E94260A62E0CE010E949C0297\r\n:100760006F856062CE010E941F0384E0888BCE01FA\r\n:100770000E943A03CE010E94220382E0898B66E048\r\n:10078000CE01DF91CF911F910F910C941F036062F6\r\n:10079000CE010E941F0384E991E10E94260A6F8521\r\n:1007A0006062CE010E941F0386E990E00E94260A43\r\n:1007B0006F856062CE010E941F03D2CFCF92EF926D\r\n:1007C0000F93FC011382128285E391E09183808371\r\n:1007D00064838FEF8583468327830087E186C28603\r\n:1007E0001386148615861686178620E041E060E1A0\r\n:1007F000CF010F91EF90CF900C94420341E00E9403\r\n:10080000F60281E090E00895FC01918D228D892F00\r\n:1008100090E0805C9F4F821B91098F739927089508\r\n:10082000FC01918D828D981731F0828DE80FF11DBA\r\n:10083000858D90E008958FEF9FEF0895FC01918DD5\r\n:10084000828D981761F0A28DAE0FBF2FB11D5D96FE\r\n:100850008C91928D9F5F9F73928F90E008958FEFA0\r\n:100860009FEF0895FC01538D448D252F30E0842F98\r\n:1008700090E0821B930B541710F0CF9608950197C8\r\n:10088000089588E995E0892B49F080E090E0892B74\r\n:1008900029F00E94980581110C9400000895FC0134\r\n:1008A000A48DA80FB92FB11DA35ABF4F2C91848DD1\r\n:1008B00090E001968F739927848FA689B7892C932E\r\n:1008C000A089B1898C91837080648C93938D848D81\r\n:1008D000981306C00288F389E02D80818F7D808384\r\n:1008E0000895CF93DF93EC01888D8823B9F0AA890E\r\n:1008F000BB89E889F9898C9185FD03C0808186FDDB\r\n:100900000DC00FB607FCF7CF8C9185FFF2CF808129\r\n:1009100085FFEDCFCE010E944F04E9CFDF91CF914B\r\n:100920000895EF92FF920F931F93CF93DF93EC0103\r\n:1009300081E0888F9B8D8C8D98131AC0E889F98986\r\n:10094000808185FF15C09FB7F894EE89FF89608389\r\n:10095000E889F98980818370806480839FBF81E00A\r\n:1009600090E0DF91CF911F910F91FF90EF9008954C\r\n:10097000F62E0B8D10E00F5F1F4F0F731127E02E27\r\n:100980008C8D8E110CC00FB607FCFACFE889F9895F\r\n:10099000808185FFF5CFCE010E944F04F1CFEB8D12\r\n:1009A000EC0FFD2FF11DE35AFF4FF0829FB7F89433\r\n:1009B0000B8FEA89FB8980818062CFCFCF92DF9253\r\n:1009C000EF92FF921F93CF93DF93EC016A017B01BB\r\n:1009D000122FE889F98982E08083C11481EED8065C\r\n:1009E000E104F104A1F060E079E08DE390E0A7017B\r\n:1009F00096010E94380B2150310941095109569541\r\n:100A0000479537952795211580E1380798F0E889B3\r\n:100A1000F989108260E874E88EE190E0A701960100\r\n:100A20000E94380B215031094109510956954795CB\r\n:100A300037952795EC85FD853083EE85FF852083EE\r\n:100A4000188EEC89FD891083EA89FB898081806199\r\n:100A50008083EA89FB89808188608083EA89FB89B9\r\n:100A6000808180688083EA89FB8980818F7D808393\r\n:100A7000DF91CF911F91FF90EF90DF90CF9008957D\r\n:100A80001F920F920FB60F9211242F938F939F9363\r\n:100A9000EF93FF93E0917A01F0917B018081E091E7\r\n:100AA0008001F091810182FD1BC0908180918301C2\r\n:100AB0008F5F8F7320918401821741F0E091830151\r\n:100AC000F0E0E659FE4F958F80938301FF91EF91FF\r\n:100AD0009F918F912F910F900FBE0F901F9018959F\r\n:100AE0008081F4CF1F920F920FB60F9211242F9393\r\n:100AF0003F934F935F936F937F938F939F93AF93A6\r\n:100B0000BF93EF93FF938AE691E00E944F04FF9119\r\n:100B1000EF91BF91AF919F918F917F916F915F9175\r\n:100B20004F913F912F910F900FBE0F901F901895EE\r\n:100B30008AE691E00E94040421E0892B09F420E078\r\n:100B4000822F0895EAE6F1E01382128288EE93E0A4\r\n:100B5000A0E0B0E084839583A683B78381E491E02D\r\n:100B60009183808385EC90E09587848784EC90E086\r\n:100B70009787868780EC90E0918B808B81EC90E06A\r\n:100B8000938B828B82EC90E0958B848B86EC90E04B\r\n:100B9000978B868B118E128E138E148E0895AF92C2\r\n:100BA000BF92CF92DF92EF92FF920F931F93CF935A\r\n:100BB000DF936C017B018B01040F151FEB015E01BC\r\n:100BC000AE18BF08C017D10759F06991D601ED9151\r\n:100BD000FC910190F081E02DC6010995892B79F7F0\r\n:100BE000C501DF91CF911F910F91FF90EF90DF90A2\r\n:100BF000CF90BF90AF900895FB0101900020E9F7DE\r\n:100C00003197AF01461B570BDC01ED91FC9102803F\r\n:100C1000F381E02D09946115710511F00C94FC0528\r\n:100C200090E080E008956FE471E00C94FC050F9370\r\n:100C30001F93CF93DF938C01D0E0C0E06115710565\r\n:100C400019F00E94FC05EC01C8010E9413068C0FEC\r\n:100C50009D1FDF91CF911F910F9108954F925F9249\r\n:100C60006F927F928F929F92AF92BF92CF92DF92BC\r\n:100C7000EF92FF920F931F93CF93DF9300D000D09A\r\n:100C80001F92CDB7DEB78B0129013A019091000187\r\n:100C90008917C9F09F3F09F47EC00F900F900F9005\r\n:100CA0000F900F90DF91CF911F910F91FF90EF90D8\r\n:100CB000DF90CF90BF90AF909F908F907F906F907C\r\n:100CC0005F904F900895E8E6F0E094919D8397FD42\r\n:100CD000E4CF61E00E94950A8D81882321F09D81F7\r\n:100CE000923009F052C14801B12CA12C60E072E1B0\r\n:100CF0008AE790E0A50198010E945A0B29833A8364\r\n:100D00004B835C8369017A0181E0C81AD108E1084C\r\n:100D1000F1089FEFC916D104E104F10409F00CF4C5\r\n:100D200009C160E472E48FE090E0A50198010E949F\r\n:100D30005A0B69017A0181E0C81AD108E108F1086B\r\n:100D40009D81923009F0AAC08FEFC816D104E1044A\r\n:100D5000F10409F00CF4EEC160E970ED83E090E07D\r\n:100D6000A50198010E945A0B69017A0191E0C91A04\r\n:100D7000D108E108F1088FEFC816D104E104F104AD\r\n:100D800011F00CF087C183E09091B100987F892B1E\r\n:100D90008093B100D7C080930001E8E6F0E0949121\r\n:100DA0009D839F3F09F479CF913061F150F09230EB\r\n:100DB00009F44EC09D8197FD70CF61E00E94950AB5\r\n:100DC0008ECF14BC15BC94B5926094BD95B591605E\r\n:100DD00095BD282F30E0F901EF56FF4FE491F0E088\r\n:100DE000EE0FFF1FE155FF4F4591549150931702AD\r\n:100DF00040931602F901E358FF4FE491E093150286\r\n:100E00001D8267CF10928000109281009091810026\r\n:100E100098609093810090918100916090938100FF\r\n:100E2000282F30E0F901EF56FF4FE491F0E0EE0F8C\r\n:100E3000FF1FE155FF4F459154915093100240938D\r\n:100E40000F02F901E358FF4FE491E0930E0241CF06\r\n:100E50001092B0001092B1009091B0009260909307\r\n:100E6000B0009091B10091609093B100282F30E0D4\r\n:100E7000F901EF56FF4FE491F0E0EE0FFF1FE1554F\r\n:100E8000FF4F459154915093090240930802F90194\r\n:100E9000E358FF4FE491E09307021BCF9FEFC91681\r\n:100EA000D104E104F10409F00CF46DC068E478EEBB\r\n:100EB00081E090E0A50198010E945A0B69017A0136\r\n:100EC00081E0C81AD108E108F1089D81992309F44D\r\n:100ED000FAC08FEFC816D104E104F10411F00CF050\r\n:100EE000FBC0EFC064E274EF80E090E0A5019401E4\r\n:100EF0000E945A0B69017A0181E0C81AD108E10801\r\n:100F0000F10885E09FEFC916D104E104F10409F06E\r\n:100F100008F43ACF62E17AE780E090E0A50194011D\r\n:100F20000E945A0B69017A0181E0C81AD108E108D0\r\n:100F3000F108E5C081E09D81911126CF95B5987F9C\r\n:100F4000892B85BD2FEF3FEFA901411451046104A6\r\n:100F5000710409F043C09D81913009F45EC0923064\r\n:100F600009F46DC0911199CEC7BC2093180230933B\r\n:100F7000190240931A0250931B0280916E00826006\r\n:100F800080936E008ACE82E0D6CFB12CA12C60E097\r\n:100F900072E18AE790E0A50198010E945A0B69016D\r\n:100FA0007A0181E0C81AD108E108F108C114D1041E\r\n:100FB00091E0E906F10404F591E08D81813011F6AC\r\n:100FC00080918100887F892B809381002FEF3FEFF4\r\n:100FD000A9014114510461047104F9F0D801AA0F68\r\n:100FE000BB1FA30192010E94790B28EE33E040E081\r\n:100FF00050E00E94380BAFCF68E478EE81E090E0DB\r\n:10100000A50198010E945A0B69017A0181E0C81A72\r\n:10101000D108E108F10893E0D0CFD0928900C092C6\r\n:1010200088002093110230931202409313025093D0\r\n:10103000140280916F00826080936F002ECEC09268\r\n:10104000B30020930A0230930B0240930C0250939A\r\n:101050000D02809170008260809370001ECE84E04B\r\n:101060009FEFC916D104E104F10409F008F466CF3A\r\n:10107000C980DA80EB80FC808AE0F594E794D7940D\r\n:10108000C7948A95D1F781E0C81AD108E108F10820\r\n:1010900085E054CF68E478EE81E090E0A501980106\r\n:1010A0000E945A0B69017A0181E0C81AD108E1084F\r\n:1010B000F1089FEFC916D104E104F10411F00CF01E\r\n:1010C00011CF84E061CE83E09FEFC916D104E10423\r\n:1010D000F10409F00CF432CF62E17AE780E090E0AD\r\n:1010E000A50194010E945A0B69017A0181E0C81A96\r\n:1010F000D108E108F1089D81992309F4B0CF86E079\r\n:101100009FEFC916D104E104F10409F008F43CCEC4\r\n:10111000C980DA80EB80FC809AE0F594E794D7945C\r\n:10112000C7949A95D1F781E0C81AD108E108F1086F\r\n:1011300087E02ACE82E028CE813039F018F0823064\r\n:1011400051F0089510926E00089580916F008D7F88\r\n:1011500080936F000895809170008D7F8093700060\r\n:1011600081E08093B0008091B100887F846080939B\r\n:10117000B1001092B3000895CF93C82F8091000161\r\n:10118000C8130DC0E8E6F0E084919FEF9093000152\r\n:101190000E949C0860E08C2FCF910C94D10A8FEFB5\r\n:1011A000F7CF1F920F920FB60F9211242F933F93F8\r\n:1011B0004F935F936F937F938F939F93AF93BF935F\r\n:1011C000EF93FF9380910A0290910B02A0910C0281\r\n:1011D000B0910D02892B8A2B8B2BD1F190910702B4\r\n:1011E000E0910802F0910902808189278083809133\r\n:1011F0000A0290910B02A0910C02B0910D021816F8\r\n:1012000019061A061B069CF480910A0290910B02A3\r\n:10121000A0910C02B0910D020197A109B109809330\r\n:101220000A0290930B02A0930C02B0930D02FF915F\r\n:10123000EF91BF91AF919F918F917F916F915F914E\r\n:101240004F913F912F910F900FBE0F901F901895C7\r\n:10125000809100010E94BC08EACF4F925F926F928A\r\n:101260007F92AF92BF92CF92DF92EF92FF920F9355\r\n:101270001F93CF93DF93CDB7DEB729013A019B01CE\r\n:10128000AC01241935094609570989899A89AB891E\r\n:10129000BC89BC01CD016A197B098C099D090E949A\r\n:1012A000280BA801970124193509460957090E94FE\r\n:1012B0005A0BCA01B9016A0D7B1D8C1D9D1DDF9162\r\n:1012C000CF911F910F91FF90EF90DF90CF90BF9043\r\n:1012D000AF907F906F905F904F90089508950E9417\r\n:1012E000310A0E946E090E940401C1E4D4E00E9408\r\n:1012F00089012097E1F30E944104F9CF1F920F92D8\r\n:101300000FB60F9211242F933F938F939F93AF9318\r\n:10131000BF9380911D0290911E02A0911F02B09177\r\n:10132000200230911C0223E0230F2D3758F501963F\r\n:10133000A11DB11D20931C0280931D0290931E02DB\r\n:10134000A0931F02B093200280912102909122026B\r\n:10135000A0912302B09124020196A11DB11D80939A\r\n:10136000210290932202A0932302B0932402BF9102\r\n:10137000AF919F918F913F912F910F900FBE0F9042\r\n:101380001F90189526E8230F0296A11DB11DD2CFFC\r\n:101390003FB7F8948091210290912202A0912302FC\r\n:1013A000B091240226B5A89B05C02F3F19F00196E5\r\n:1013B000A11DB11D3FBFBA2FA92F982F8827BC01AF\r\n:1013C000CD01620F711D811D911D42E0660F771FD7\r\n:1013D000881F991F4A95D1F708958F929F92AF92D7\r\n:1013E000BF92CF92DF92EF92FF926B017C010E943D\r\n:1013F000C8094B015C01C114D104E104F104E9F016\r\n:101400000E94270B0E94C809681979098A099B095B\r\n:10141000683E73408105910570F321E0C21AD1083E\r\n:10142000E108F10888EE880E83E0981EA11CB11C2B\r\n:10143000C114D104E104F10429F7FF90EF90DF908B\r\n:10144000CF90BF90AF909F908F900895823091057C\r\n:1014500038F0880F991F880F991F05970197F1F7AA\r\n:101460000895789484B5826084BD84B5816084BD1C\r\n:1014700085B5826085BD85B5816085BDEEE6F0E00D\r\n:10148000808181608083E1E8F0E010828081826069\r\n:101490008083808181608083E0E8F0E080818160EA\r\n:1014A0008083E1EBF0E0808184608083E0EBF0E01A\r\n:1014B000808181608083EAE7F0E0808184608083BE\r\n:1014C0008081826080838081816080838081806868\r\n:1014D00080831092C1000895833081F028F4813018\r\n:1014E00099F08230A9F008958730A9F08830C9F0CA\r\n:1014F0008430B1F4809180008F7D03C080918000A2\r\n:101500008F7780938000089584B58F7784BD089588\r\n:1015100084B58F7DFBCF8091B0008F778093B00032\r\n:1015200008958091B0008F7DF9CFCF93DF9390E045\r\n:10153000FC01E358FF4F24918F569F4FFC0184918B\r\n:101540008823C9F090E0880F991FFC01E754FF4FF2\r\n:10155000A591B491FC01E155FF4FC591D491611162\r\n:101560000DC09FB7F8948C91209582238C9388812D\r\n:10157000282328839FBFDF91CF910895623051F4D3\r\n:101580009FB7F8943C91822F809583238C93E881B8\r\n:101590002E2BEFCF8FB7F894EC912E2B2C938FBF7F\r\n:1015A000EACF1F93CF93DF93282F30E0F901E7595B\r\n:1015B000FF4F8491F901E358FF4FD491F901EF56A1\r\n:1015C000FF4FC491CC23A9F0162F81110E946C0A01\r\n:1015D000EC2FF0E0EE0FFF1FE155FF4FA591B49106\r\n:1015E0008FB7F894EC91111108C0D095DE23DC93ED\r\n:1015F0008FBFDF91CF911F910895DE2BF8CF0F930E\r\n:101600001F9390E0FC01E358FF4F7491FC01EF56EB\r\n:10161000FF4FE4916111672FF0E0EE0FFF1FEB55D4\r\n:10162000FF4F8591949189019A013F70462F672F52\r\n:101630000E948E00611571058105910529F06F5F8B\r\n:101640007F4F8F4F9F4F9F701F910F910895089567\r\n:10165000DB018F939F930E94790BBF91AF91A29F63\r\n:10166000800D911DA39F900DB29F900D11240895A0\r\n:10167000A1E21A2EAA1BBB1BFD010DC0AA1FBB1F96\r\n:10168000EE1FFF1FA217B307E407F50720F0A21B08\r\n:10169000B30BE40BF50B661F771F881F991F1A9475\r\n:1016A00069F760957095809590959B01AC01BD019F\r\n:1016B000CF010895052E97FB1EF400940E94710B34\r\n:1016C00057FD07D00E94380B07FC03D04EF40C9452\r\n:1016D000710B50954095309521953F4F4F4F5F4F7F\r\n:1016E000089590958095709561957F4F8F4F9F4F8E\r\n:1016F00008950E948A0BA59F900DB49F900DA49F02\r\n:10170000800D911D11240895EE0FFF1F0590F49197\r\n:10171000E02D0994A29FB001B39FC001A39F700D5B\r\n:10172000811D1124911DB29F700D811D1124911DE9\r\n:101730000895FB01DC0101900D920020E1F708956E\r\n:10174000AEE0B0E0E6EAFBE00C945C0E0D891E8989\r\n:101750008F89988D26E02C831A83098397FF02C016\r\n:1017600080E090E801979E838D83AE01455E5F4FD8\r\n:10177000698D7A8DCE0101960E94D00B4D815E81DC\r\n:1017800057FD0AC02F813885421753070CF49A0180\r\n:10179000020F131FF80110822E96E4E00C94780ECD\r\n:1017A000ABE0B0E0E6EDFBE00C944E0E7C013B01BB\r\n:1017B0008A01FC0117821682838181FFC8C1CE0194\r\n:1017C00001965C01F7019381F30193FD859193FFED\r\n:1017D00081913F01882309F453C1853239F493FD87\r\n:1017E000859193FF81913F01853229F4B70190E003\r\n:1017F0000E94C00DE7CF912C212C312CFFE1F31575\r\n:1018000038F08B3211F190F4803209F1833229F1F2\r\n:1018100037FC3CC020ED280F2A3050F536FE20C0A2\r\n:101820008AE0989E200D1124922E06C08D3291F0F0\r\n:10183000803371F7689430F8F30193FD859193FF3D\r\n:1018400081913F018111DACF21C0689431F8689409\r\n:1018500032F8F2CF689433F8EFCF689434F8ECCFD5\r\n:10186000EAE02E9E200D1124222E689435F8E4CF54\r\n:101870008E3229F436FC04C1689436F8DDCF8C36FC\r\n:1018800019F4689437F8D8CF8836B1F2982F9F7D35\r\n:1018900095549330E0F08336A1F18337C1F183355D\r\n:1018A00009F063C02801F2E04F0E511CF801C0801E\r\n:1018B000D180692D70E036FC02C06FEF7FEFC6016A\r\n:1018C0000E94AA0D4C01689437F882010AC00C5F8F\r\n:1018D0001F4FFFE3F98388248394912C6501E894DA\r\n:1018E00037F833FE2DC0522C8114910471F5552028\r\n:1018F00009F468CFB70180E290E00E94C00D5A94CD\r\n:10190000F6CFF801808189830E5F1F4FE4CF280155\r\n:10191000F2E04F0E511CF801C080D180692D70E0BB\r\n:1019200036FC02C06FEF7FEFC6010E94B50D4C017F\r\n:101930008201D5CFB70180E290E00E94C00D2A94C9\r\n:101940002814190409F0B0F7CECFF60137FC8591C1\r\n:1019500037FE81916F01B70190E00E94C00D5110D8\r\n:101960005A94F1E08F1A9108BFCF843619F0893666\r\n:1019700009F077C0F80137FE6BC060817181828108\r\n:1019800093810C5F1F4FF32DFF763F2E97FF09C009\r\n:1019900090958095709561957F4F8F4F9F4F68947C\r\n:1019A00037F82AE030E0A5010E94F00DC82ECA18D1\r\n:1019B0008C2C432C36FE0CC0E89440F8C91440F43B\r\n:1019C00034FE05C032FC03C0F32DFE7E4F2E892C61\r\n:1019D00044FE95C0FE01EC0DF11D8081803309F0BD\r\n:1019E00087C0242D297E422E842D8870582E43FCDA\r\n:1019F00095C040FE8FC09C2C821418F42C0C922CA5\r\n:101A0000981844FE91C0B70180E390E00E94C00D99\r\n:101A100042FE09C088E790E041FE02C088E590E000\r\n:101A2000B7010E94C00DC91408F48AC0CA94D12C11\r\n:101A30009FEFC91AD90ACA0CDB1CF60182916F010B\r\n:101A4000B70190E00E94C00DAC14BD04B1F74FCFB8\r\n:101A500060817181072E000C880B990B0E5F1F4F60\r\n:101A600092CFD32CE894D4F82AE030E0853739F1CE\r\n:101A7000232D297FD22E8F3601F148F48835A9F025\r\n:101A8000F701868197812B96E2E10C946A0E8037EC\r\n:101A900049F08837A9F7D4FE02C06894D2F820E153\r\n:101AA00030E00DC06894D4F8F6CF34FE03C0822F26\r\n:101AB0008660D82E20E132E002C028E030E0F80154\r\n:101AC000D7FE0FC060817181828193810C5F1F4FAF\r\n:101AD000A5010E94F00DC82ECA183D2CE89437F8D5\r\n:101AE00067CF6081718190E080E00E5F1F4FF0CF83\r\n:101AF00042FC02C0839478CF8394839475CF842D65\r\n:101B0000867809F471CFF6CFB70180E290E00E94A9\r\n:101B1000C00D83948214C0F3512C73CF522C5818EB\r\n:101B2000821408F46ECFF8CF842D867809F47BCF29\r\n:101B30008BE241FE80E247FC8DE2B70190E071CF7D\r\n:101B4000B70180E390E00E94C00D9A946CCF8FEFB4\r\n:101B50009FEF99CFFC010590615070400110D8F7BC\r\n:101B6000809590958E0F9F1F0895FC0161507040E5\r\n:101B700001900110D8F7809590958E0F9F1F0895C2\r\n:101B80000F931F93CF93DF93182F092FEB018B81B6\r\n:101B900081FD09C01FEF0FEF812F902FDF91CF91B3\r\n:101BA0001F910F91089582FF14C02E813F818C8177\r\n:101BB0009D81281739073CF4E881F981CF0101960E\r\n:101BC0009983888310838E819F8101969F838E8362\r\n:101BD000E3CFE885F985812F0995892BA1F3DACF29\r\n:101BE000FA01AA27283051F1203181F1E8946F934E\r\n:101BF0006E7F6E5F7F4F8F4F9F4FAF4FB1E03ED0F4\r\n:101C0000B4E03CD0670F781F891F9A1FA11D680F91\r\n:101C1000791F8A1F911DA11D6A0F711D811D911DC4\r\n:101C2000A11D20D009F468943F912AE0269F112439\r\n:101C30003019305D3193DEF6CF010895462F47709D\r\n:101C4000405D4193B3E00FD0C9F7F6CF462F4F70F8\r\n:101C5000405D4A3318F0495D31FD4052419302D056\r\n:101C6000A9F7EACFB4E0A6959795879577956795FC\r\n:101C7000BA95C9F700976105710508959B01AC01FC\r\n:101C80000A2E06945795479537952795BA95C9F723\r\n:101C9000620F731F841F951FA01D08952F923F92FE\r\n:101CA0004F925F926F927F928F929F92AF92BF926C\r\n:101CB000CF92DF92EF92FF920F931F93CF93DF9318\r\n:101CC000CDB7DEB7CA1BDB0B0FB6F894DEBF0FBE75\r\n:101CD000CDBF09942A88398848885F846E847D84C2\r\n:101CE0008C849B84AA84B984C884DF80EE80FD80C4\r\n:101CF0000C811B81AA81B981CE0FD11D0FB6F8943A\r\n:0E1D0000DEBF0FBECDBFED010895F894FFCFFA\r\n:101D0E00FF252D3136730053544F50210053414659\r\n:101D1E00450043415554494F4E00446973743A206F\r\n:101D2E00256C6420636D00446973743A202D2D2D4B\r\n:101D3E000000000000FE03CF057B027E02000000C3\r\n:101D4E00009104CF053204710404041E0410040D26\r\n:021D5E000A0079\r\n:00000001FF\r\n";
+
+  // web/sim.js
+  var state = { distance: 150, echoUs: 0, pings: 0, serial: [], beeps: [] };
+  var uno = makeUno(parking_sensor_default, (line) => {
+    state.serial.push(line);
+    state.serial = state.serial.slice(-6);
+  });
+  var { cpu, B: portB, C: portC, D: portD, high, run } = uno;
+  attachSonar(uno, () => state.distance, (width) => {
+    state.echoUs = width;
+    state.pings++;
+  });
+  var buz = attachBuzzer(uno);
+  state.beeps = buz.beeps;
+  var buzzer = () => buz.freq();
+  var lcd = new Array(128).fill(" ");
+  var en = false;
+  var fourBit = false;
+  var pending = null;
+  var ddram = 0;
+  function lcdByte(rs, v) {
+    if (rs) {
+      lcd[ddram] = String.fromCharCode(v);
+      ddram = ddram + 1 & 127;
+    } else if (v & 128) ddram = v & 127;
+    else if (v === 1) {
+      lcd.fill(" ");
+      ddram = 0;
+    } else if (v === 2) ddram = 0;
+  }
+  portB.addListener(() => {
+    const e = high(portB, 3);
+    if (en && !e) {
+      const nib = (high(portD, 5) ? 1 : 0) | (high(portD, 6) ? 2 : 0) | (high(portD, 7) ? 4 : 0) | (high(portC, 0) ? 8 : 0);
+      const rs = high(portB, 4);
+      if (!fourBit) {
+        if (!rs && nib === 2) fourBit = true;
+      } else if (pending === null) pending = nib;
+      else {
+        lcdByte(rs, pending << 4 | nib);
+        pending = null;
+      }
+    }
+    en = e;
+  });
+  var leds = () => ({ red: high(portD, 2), yellow: high(portD, 3), green: high(portD, 4) });
+  var cv = document.getElementById("sim");
+  var g = cv.getContext("2d");
+  var SX = 170;
+  var SY = 215;
+  var xOf = (d) => SX + 30 + 940 * Math.sqrt(d / 450);
+  var dOf = (x) => Math.max(2, Math.min(450, Math.round(450 * Math.pow(Math.max(0, x - SX - 30) / 940, 2))));
+  var { box, text, lin, rad, circle, shadow, wire, uno: drawUno, sonar, led, resistor, buzzer: drawBuzzer, bench, breadboard } = kit(g);
+  function drawScene() {
+    g.save();
+    g.beginPath();
+    g.roundRect(20, 60, 1240, 270, 14);
+    g.clip();
+    g.fillStyle = lin(0, 60, 0, 265, "#6f7781", "#9aa1a9");
+    g.fillRect(20, 60, 1240, 205);
+    g.fillStyle = "rgba(0,0,0,.08)";
+    for (let x = 20; x < 1260; x += 155) g.fillRect(x, 60, 2, 205);
+    g.fillStyle = lin(0, 265, 0, 330, "#55585d", "#2f3135");
+    g.fillRect(20, 265, 1240, 65);
+    for (let i = 0; i < 500; i++) {
+      g.fillStyle = i % 2 ? "rgba(255,255,255,.07)" : "rgba(0,0,0,.16)";
+      g.fillRect(20 + i * 397 % 1240, 267 + i * 131 % 62, 2, 2);
+    }
+    for (const d of [10, 30, 100, 200, 300, 400]) {
+      g.fillStyle = "#e8c13a";
+      g.fillRect(xOf(d), 290, 3, 16);
+      text(d + " cm", xOf(d), 319, 12, "#e5e7eb", "center");
+    }
+    text("Sound waves in slow motion. Drag the car.", 36, 79, 13, "#1f2937", "left", SANS, 600);
+    const cx = xOf(state.distance), t = cpu.cycles / HZ;
+    const span = cx - SX - 20, period = 0.9;
+    for (let k = 0; k < 3; k++) {
+      const p = (t / period + k / 3) % 1, out = p < 0.5, r = span * (out ? p * 2 : (p - 0.5) * 2);
+      if (r < 8 || !out && state.distance > 400) continue;
+      g.beginPath();
+      if (out) g.arc(SX + 8, SY - 14, r, -0.26, 0.26);
+      else g.arc(cx, SY + 12, r, Math.PI - 0.26, Math.PI + 0.26);
+      g.strokeStyle = out ? "#1d4ed8" : "#fbbf24";
+      g.globalAlpha = 0.95 - 0.6 * r / span;
+      g.lineWidth = 3.5;
+      g.stroke();
+      g.globalAlpha = 1;
+    }
+    shadow(() => box(SX - 34, SY + 10, 14, 70, lin(SX - 34, 0, SX - 20, 0, "#9ca3af", "#374151", "#9ca3af"), 3));
+    box(SX - 56, SY + 74, 60, 12, "#1f2937", 4);
+    box(SX - 40, SY - 40, 26, 84, lin(SX - 40, 0, SX - 14, 0, "#1c63ad", "#0f3f74"), 3);
+    for (const [yy, n] of [[SY - 16, "T"], [SY + 22, "R"]]) {
+      box(SX - 16, yy - 17, 30, 34, lin(0, yy - 17, 0, yy + 17, "#f4f6f8", "#6d757f", "#aab1ba"), 5);
+      box(SX + 12, yy - 14, 6, 28, "#2a2e34", 2);
+      text(n, SX - 2, yy, 13, "#1e293b", "center", SANS, 700);
+    }
+    car(cx, SY);
+    const label = state.distance > 400 ? "out of range" : state.distance + " cm";
+    g.strokeStyle = "#111827";
+    g.lineWidth = 1.5;
+    g.beginPath();
+    g.moveTo(SX + 18, 112);
+    g.lineTo(cx, 112);
+    g.moveTo(SX + 18, 104);
+    g.lineTo(SX + 18, 120);
+    g.moveTo(cx, 104);
+    g.lineTo(cx, 120);
+    g.stroke();
+    const mid = Math.max((SX + 18 + cx) / 2, 420);
+    box(mid - 72, 86, 144, 28, "#111827", 14);
+    text(label, mid, 101, 17, "#fff", "center", SANS, 700);
+    g.restore();
+  }
+  function car(x, y) {
+    g.fillStyle = "rgba(0,0,0,.35)";
+    g.beginPath();
+    g.ellipse(x + 82, y + 68, 100, 9, 0, 0, 7);
+    g.fill();
+    const body = () => {
+      g.beginPath();
+      g.moveTo(x + 4, y + 48);
+      g.quadraticCurveTo(x - 2, y + 8, x + 12, y - 4);
+      g.lineTo(x + 30, y - 42);
+      g.quadraticCurveTo(x + 36, y - 52, x + 52, y - 52);
+      g.lineTo(x + 98, y - 52);
+      g.quadraticCurveTo(x + 112, y - 50, x + 128, y - 14);
+      g.quadraticCurveTo(x + 168, y - 6, x + 172, y + 14);
+      g.lineTo(x + 172, y + 48);
+      g.closePath();
+    };
+    body();
+    g.fillStyle = lin(0, y - 52, 0, y + 50, "#f0707c", "#c61f33", "#7d0f1f");
+    g.fill();
+    g.beginPath();
+    g.moveTo(x + 22, y - 6);
+    g.lineTo(x + 40, y - 42);
+    g.lineTo(x + 70, y - 43);
+    g.lineTo(x + 70, y - 8);
+    g.closePath();
+    g.moveTo(x + 77, y - 43);
+    g.lineTo(x + 97, y - 43);
+    g.lineTo(x + 116, y - 10);
+    g.lineTo(x + 77, y - 8);
+    g.closePath();
+    g.fillStyle = lin(x, y - 45, x + 90, y, "#dff3ff", "#4a7896", "#1d3448");
+    g.fill();
+    g.strokeStyle = "rgba(0,0,0,.35)";
+    g.lineWidth = 1.5;
+    g.beginPath();
+    g.moveTo(x + 73, y - 4);
+    g.lineTo(x + 73, y + 42);
+    g.stroke();
+    box(x + 82, y + 4, 16, 4, "#e5e7eb", 2);
+    box(x + 2, y + 2, 9, 20, state.distance < 30 ? "#ff2b2b" : "#8f1420", 3);
+    box(x + 162, y + 12, 10, 12, "#fff3b0", 4);
+    box(x - 1, y + 36, 24, 14, "#1f2937", 4);
+    for (const wx of [x + 42, x + 134]) {
+      circle(wx, y + 48, 22, "#0b0c0e");
+      circle(wx, y + 48, 13, rad(wx, y + 48, 13, "#f3f4f6", "#6b7280"));
+      g.strokeStyle = "#4b5563";
+      g.lineWidth = 2.5;
+      for (let a = 0; a < 5; a++) {
+        g.beginPath();
+        g.moveTo(wx, y + 48);
+        g.lineTo(wx + 12 * Math.cos(a * 1.257), y + 48 + 12 * Math.sin(a * 1.257));
+        g.stroke();
+      }
+      circle(wx, y + 48, 3.5, "#d1d5db");
+    }
+  }
+  function drawHardware() {
+    bench(20, 345, 780, 355);
+    const L = leds(), f = buzzer();
+    const pins = drawUno(255, 385);
+    shadow(() => box(540, 372, 248, 122, "#0c5a3a", 4));
+    for (const [hx, hy] of [[548, 380], [780, 380], [548, 486], [780, 486]]) circle(hx, hy, 4, "#d1d5db");
+    box(550, 390, 228, 88, "#14161a", 3);
+    box(558, 398, 212, 72, lin(0, 398, 0, 470, "#2f6bff", "#1842c4"), 2);
+    for (let row = 0; row < 2; row++) for (let i = 0; i < 16; i++) {
+      box(562 + i * 12.8, 406 + row * 30, 11.6, 26, "rgba(0,0,40,.18)", 0);
+      text(lcd[row * 64 + i], 568 + i * 12.8, 420 + row * 30, 19, "#eef4ff", "center", MONO, 700);
+    }
+    const s = sonar(130, 440);
+    breadboard(45, 545, 255, 140);
+    const lx = [90, 160, 230], names = ["green", "yellow", "red"];
+    wire(pins["4"], [lx[0] - 6, 645], "#22c55e", -105);
+    wire(pins["3"], [lx[1] - 6, 645], "#eab308", -115);
+    wire(pins["2"], [lx[2] - 6, 645], "#ef4444", -125);
+    names.forEach((n, i) => {
+      resistor(lx[i] + 6, 655);
+      led(lx[i], 600, n, L[n]);
+    });
+    wire(s.VCC, pins["5V"], "#ef4444", 110);
+    wire(s.GND, pins["GND"], "#222", 92);
+    wire(s.TRIG, pins["9"], "#f97316", -130);
+    wire(s.ECHO, pins["10"], "#a855f7", -118);
+    drawBuzzer(380, 625, f);
+    wire(pins["8"], [365, 605], "#e879f9", 90);
+    ["12", "11", "5", "6"].forEach((p, i) => wire(pins[p], [562 + i * 11, 490], "#38bdf8", -100 - i * 8));
+    wire(pins["7"], [606, 490], "#38bdf8", -132);
+    wire(pins["A0"], [617, 490], "#38bdf8", 46);
+    [["under 30 cm: STOP", "#fca5a5"], ["30 to 99 cm: CAUTION", "#fde047"], ["100 cm or more: SAFE", "#86efac"], ["under 10 cm: solid tone", "#f0abfc"]].forEach(([v, c], i) => {
+      box(575, 545 + i * 34, 200, 27, "rgba(0,0,0,.45)", 13);
+      text(v, 675, 559 + i * 34, 13, c, "center", SANS, 600);
+    });
+  }
+  function drawSignals() {
+    box(815, 345, 445, 355, "#111c30", 14, "#24344f");
+    text("Oscilloscope (last ping)", 831, 366, 14, "#7f93b3");
+    box(831, 382, 413, 92, "#04140c", 6);
+    g.strokeStyle = "rgba(80,200,140,.18)";
+    g.lineWidth = 1;
+    for (let x = 831; x <= 1244; x += 41.3) {
+      g.beginPath();
+      g.moveTo(x, 382);
+      g.lineTo(x, 474);
+      g.stroke();
+    }
+    for (let y = 382; y <= 474; y += 23) {
+      g.beginPath();
+      g.moveTo(831, y);
+      g.lineTo(1244, y);
+      g.stroke();
+    }
+    const us = state.echoUs, w = Math.min(320, us / 25e3 * 320);
+    const trace = (y, x0, width, color, label) => {
+      text(label, 838, y - 12, 11, color, "left", MONO);
+      g.save();
+      g.shadowColor = color;
+      g.shadowBlur = 8;
+      g.strokeStyle = color;
+      g.lineWidth = 2;
+      g.beginPath();
+      g.moveTo(880, y);
+      g.lineTo(x0, y);
+      g.lineTo(x0, y - 22);
+      g.lineTo(x0 + width, y - 22);
+      g.lineTo(x0 + width, y);
+      g.lineTo(1238, y);
+      g.stroke();
+      g.restore();
+    };
+    trace(421, 886, 5, "#ffb347", "TRIG");
+    trace(462, 895, w, "#5dffa0", "ECHO");
+    text(`ECHO high for ${us.toLocaleString("en-US")} \xB5s`, 831, 494, 15, "#e2e8f0");
+    text(us >= 3e4 ? "longer than 30,000 \xB5s: no reading" : `distance = ${us} / 58 = ${Math.round(us / 58)} cm`, 831, 517, 15, "#fff", "left", SANS, 700);
+    box(831, 540, 413, 145, "#05080f", 8);
+    text("Serial Monitor  9600 baud", 843, 556, 12, "#64789c", "left", MONO);
+    state.serial.forEach((s, i) => text(s, 843, 578 + i * 18, 14, "#4ade80", "left", MONO));
+  }
+  var caption = "";
+  function draw() {
+    g.fillStyle = "#0b1220";
+    g.fillRect(0, 0, 1280, 720);
+    text("Arduino Ultrasonic Parking Sensor", 22, 31, 25, "#fff", "left", SANS, 800);
+    if (caption) {
+      g.font = `600 17px ${SANS}`;
+      const w = g.measureText(caption).width + 28;
+      box(1260 - w, 15, w, 34, "#1d4ed8", 17);
+      text(caption, 1246, 32, 17, "#fff", "right", SANS, 600);
+    }
+    drawScene();
+    drawHardware();
+    drawSignals();
+  }
+  var script = [
+    // [seconds, distance cm, caption]
+    [0, 180, "The Arduino sends a 10 \xB5s trigger pulse"],
+    [4, 180, "Sound bounces off the car and returns"],
+    [9, 60, "CAUTION zone: yellow LED, beeping"],
+    [13, 60, "Echo time / 58 = distance in cm"],
+    [17, 20, "STOP zone: red LED, fast beeps"],
+    [20, 20, "Closer than 10 cm: continuous tone"],
+    [23, 6, "Closer than 10 cm: continuous tone"],
+    [27, 6, "Backing away"],
+    [32, 250, "SAFE zone: green LED"],
+    [34, 450, "Beyond 400 cm: no echo"],
+    [37, 450, "Beyond 400 cm: no echo"],
+    [39, 150, "SAFE zone: green LED"],
+    [41, 150, ""]
+  ];
+  var DEMO_LEN = 41;
+  function scriptAt(t) {
+    let i = 0;
+    while (i < script.length - 2 && t >= script[i + 1][0]) i++;
+    const [t0, d0, c] = script[i], [t1, d1] = script[i + 1];
+    return { d: Math.round(d0 + (d1 - d0) * Math.min(1, (t - t0) / (t1 - t0))), c };
+  }
+  var $ = (id) => document.getElementById(id);
+  var demo = true;
+  var demoT = 0;
+  var paused = false;
+  var audio = null;
+  var osc;
+  var gain;
+  function setDistance(d, fromUser) {
+    state.distance = d;
+    $("dist").value = d;
+    $("distOut").textContent = d > 400 ? d + " cm (out of range)" : d + " cm";
+    if (fromUser) {
+      demo = false;
+      caption = "";
+      $("demo").textContent = "Play demo";
+    }
+  }
+  $("dist").oninput = (e) => setDistance(+e.target.value, true);
+  $("demo").onclick = () => {
+    demo = !demo;
+    demoT = 0;
+    caption = "";
+    $("demo").textContent = demo ? "Stop demo" : "Play demo";
+  };
+  $("pause").onclick = () => {
+    paused = !paused;
+    $("pause").textContent = paused ? "Resume" : "Pause";
+  };
+  $("sound").onclick = () => {
+    if (audio) {
+      audio.close();
+      audio = null;
+      $("sound").textContent = "Sound on";
+      return;
+    }
+    audio = new AudioContext();
+    osc = audio.createOscillator();
+    gain = audio.createGain();
+    osc.type = "square";
+    gain.gain.value = 0;
+    osc.connect(gain).connect(audio.destination);
+    osc.start();
+    $("sound").textContent = "Sound off";
+  };
+  var dragging = false;
+  var toX = (e) => (e.clientX - cv.getBoundingClientRect().left) * 1280 / cv.clientWidth;
+  var toY = (e) => (e.clientY - cv.getBoundingClientRect().top) * 720 / cv.clientHeight;
+  cv.onpointerdown = (e) => {
+    const y = toY(e);
+    if (y > 60 && y < 330) {
+      dragging = true;
+      cv.setPointerCapture(e.pointerId);
+      setDistance(dOf(toX(e)), true);
+    }
+  };
+  cv.onpointermove = (e) => {
+    if (dragging) setDistance(dOf(toX(e)), true);
+  };
+  cv.onpointerup = () => dragging = false;
+  function step(dt) {
+    if (demo) {
+      const s = scriptAt(demoT % DEMO_LEN);
+      setDistance(s.d);
+      caption = s.c;
+      demoT += dt;
+    }
+    run(dt);
+    draw();
+    if (state.beeps.length > 2e3) state.beeps.splice(0, 1e3);
+  }
+  window.simApi = { step, state, lcdText: () => [0, 64].map((o) => lcd.slice(o, o + 16).join("")), leds, buzzer, setDistance, DEMO_LEN };
+  var hot = window.claude?.hot;
+  hot?.snapshot(() => ({ demo, demoT, distance: state.distance }));
+  function start(saved) {
+    if (saved && "distance" in saved) {
+      demo = saved.demo;
+      demoT = saved.demoT;
+      setDistance(saved.distance);
+      if (!demo) $("demo").textContent = "Play demo";
+    }
+    if (location.search.includes("record")) return;
+    let prev = performance.now();
+    (function frame(now) {
+      const dt = Math.min(0.05, Math.max(0, (now - prev) / 1e3));
+      prev = now;
+      if (!paused) step(dt);
+      if (audio) {
+        const f = paused ? 0 : buzzer();
+        if (f) osc.frequency.value = f;
+        gain.gain.value = f ? 0.04 : 0;
+      }
+      requestAnimationFrame(frame);
+    })(prev);
+  }
+  hot?.ready ? hot.ready(start) : start(hot?.data ?? {});
+})();
+
+</script>
+</body>
+</html>
