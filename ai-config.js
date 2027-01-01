@@ -1,4 +1,4 @@
-/* Built-in AI key for Robiqo. Leave key empty and each user can type their own in Settings.
+/* Built-in AI key for RobiQO. Leave key empty and each user can type their own in Settings.
    Anyone who has the app or website can read a key placed here and use it at your cost,
    so use a key with a spending limit.
    provider: '' (detect from the key), 'anthropic', 'gemini', 'openai', 'groq', 'openrouter' or 'custom'.
